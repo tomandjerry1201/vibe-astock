@@ -21,3 +21,5 @@ export const API_PORT = 8770;
  */
 export const ACCESS_COOKIE = "vibe_astock_access";
 export const API_COOKIE = "vibe_astock_token";
+/** 局域网单用户登录的后台会话 Cookie */
+export const LOGIN_COOKIE = "vibe_astock_login";
