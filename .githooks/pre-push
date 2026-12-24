@@ -1,0 +1,10 @@
+#!/usr/bin/env sh
+# 推送前自动扫描待推送的对象,防止 API key / 私钥 / .local 私有文件被推到远端。
+set -eu
+
+ROOT="$(git rev-parse --show-toplevel 2>/dev/null || exit 1)"
+if ! command -v node >/dev/null 2>&1; then
+  echo "[secret-scan] 未找到 Node.js,无法执行推送前密钥检查,推送已拦截。" >&2
+  exit 1
+fi
+exec node "$ROOT/scripts/secret-scan.mjs" --pre-push "$@"

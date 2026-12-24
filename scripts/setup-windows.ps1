@@ -36,6 +36,13 @@ Assert-NativeSuccess "安装 orchestrator 依赖"
 Assert-NativeSuccess "安装 desktop 依赖"
 & node (Join-Path $root "orchestrator\src\init.ts") --python $venvPython
 Assert-NativeSuccess "初始化产品目录"
+if (Get-Command git -ErrorAction SilentlyContinue) {
+  & git -C $root rev-parse --is-inside-work-tree *> $null
+  if ($LASTEXITCODE -eq 0) {
+    & git -C $root config core.hooksPath .githooks
+    Write-Host "[setup] 已启用推送前密钥扫描钩子(.githooks/pre-push)。"
+  }
+}
 if (-not $SkipDoctor) {
   & node (Join-Path $root "orchestrator\src\doctor.ts") --python $venvPython
   $doctorExit = $LASTEXITCODE

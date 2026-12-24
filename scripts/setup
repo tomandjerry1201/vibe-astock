@@ -52,6 +52,10 @@ echo "[setup] 安装本机服务依赖…"
 echo "[setup] 安装浏览器界面依赖…"
 (cd "$ROOT/desktop" && npm ci --no-audit --no-fund)
 node "$ROOT/orchestrator/src/init.ts" --python "$VENV_PYTHON"
+if command -v git >/dev/null 2>&1 && git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  echo "[setup] 启用推送前密钥扫描钩子…"
+  sh "$ROOT/scripts/install-hooks"
+fi
 
 if [ "$SKIP_DOCTOR" -eq 0 ]; then
   set +e
