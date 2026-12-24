@@ -10,6 +10,7 @@ import { PhoenixTreeLogo } from "@/components/ui/PhoenixTreeLogo";
 import { AiPageProvider } from "../../../../core/ai/pageContext";
 import { FinanceAiDock } from "@/components/ui/FinanceAiDock";
 import { UpdateBanner } from "./UpdateBanner";
+import { FontScaleMenu } from "@/components/ui/FontScaleMenu";
 import { useDarkMode } from "@/hooks/useDarkMode";
 import { usePrivacyMode } from "@/hooks/usePrivacyMode";
 import { storageGet, storageSet } from "@/lib/storage";
@@ -294,6 +295,7 @@ export function Layout() {
             </div>
             <div className="flex items-center gap-1.5" style={{ marginRight: "var(--ai-trigger-space, 0px)" }}>
               <span className="hidden text-[10px] text-muted-foreground lg:inline">本地 A 股短线工作台</span>
+              <FontScaleMenu />
               <button onClick={privacy.toggle} aria-pressed={privacy.on}
                 aria-label={privacy.on ? "关闭隐私模式" : "打开隐私模式"}
                 title={privacy.on

@@ -38,6 +38,9 @@
     --chart-grid: 220 10% 14%;
     --chart-text: 220 8% 60%;
     --chart-axis: 220 10% 24%;
+
+    /* 界面字号倍数:设置页/顶栏「字体大小」写进根元素,默认标准 = 1 */
+    --font-scale: 1;
   }
 
   .light {
@@ -105,6 +108,7 @@
     --workspace-mono-font: "SFMono-Regular", "JetBrains Mono", "Consolas", "Liberation Mono", monospace;
   }
   .light { color-scheme: light; }
+  html { font-size: calc(16px * var(--font-scale)); }
   body { @apply font-sans; margin: 0; }
   button, a, input, textarea, select { -webkit-tap-highlight-color: transparent; }
   :where(button, a, input, textarea, select):focus-visible {
@@ -142,20 +146,20 @@
   }
   .workspace-content { max-width: 1680px; margin: 0 auto; padding: 14px 18px 24px; }
   .workspace-content > div > .glass { margin-bottom: 10px; }
-  .workspace-kicker { font-family: var(--workspace-mono-font); font-size: 10px; letter-spacing: .14em; text-transform: uppercase; color: hsl(var(--primary)); }
-  .workspace-title { font-family: var(--workspace-display-font); font-size: 18px; font-weight: 600; letter-spacing: -.01em; line-height: 1.35; }
+  .workspace-kicker { font-family: var(--workspace-mono-font); font-size: calc(10px * var(--font-scale)); letter-spacing: .14em; text-transform: uppercase; color: hsl(var(--primary)); }
+  .workspace-title { font-family: var(--workspace-display-font); font-size: calc(18px * var(--font-scale)); font-weight: 600; letter-spacing: -.01em; line-height: 1.35; }
   /* 面板标题条：34px 高、底边一条线，右侧放页签或操作 */
   .workspace-panel-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 34px; padding: 6px 12px; border-bottom: 1px solid hsl(var(--border)); }
-  .workspace-panel-head h2 { font-family: var(--workspace-display-font); font-size: 12.5px; font-weight: 600; }
-  .data-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
-  .data-table :where(th) { padding: 6px 12px; font-size: 11px; font-weight: 500; color: hsl(var(--muted-foreground)); text-align: left; white-space: nowrap; border-bottom: 1px solid hsl(var(--border)); }
+  .workspace-panel-head h2 { font-family: var(--workspace-display-font); font-size: calc(12.5px * var(--font-scale)); font-weight: 600; }
+  .data-table { width: 100%; border-collapse: collapse; font-size: calc(12.5px * var(--font-scale)); }
+  .data-table :where(th) { padding: 6px 12px; font-size: calc(11px * var(--font-scale)); font-weight: 500; color: hsl(var(--muted-foreground)); text-align: left; white-space: nowrap; border-bottom: 1px solid hsl(var(--border)); }
   .data-table :where(td) { padding: 6px 12px; border-bottom: 1px solid hsl(var(--border)); vertical-align: middle; }
   .data-table :where(tbody tr:last-child td) { border-bottom: 0; }
   .data-table :where(tbody tr:hover td) { background: hsl(var(--muted) / .45); }
   .workspace-home-grid { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(280px, 1fr); gap: 10px; }
   .workspace-index { padding: 10px 12px; border-right: 1px solid hsl(var(--border)); min-width: 0; }
   .workspace-index:last-child { border-right: 0; }
-  .workspace-index-value { font-size: clamp(16px, 1.4vw, 20px); letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+  .workspace-index-value { font-size: clamp(calc(16px * var(--font-scale)), 1.4vw, calc(20px * var(--font-scale))); letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
   .workspace-editorial { font-family: var(--workspace-display-font); letter-spacing: -.02em; }
   .research-stages { display: grid; grid-template-columns: repeat(6,minmax(0,1fr)); gap: 6px; }
   .research-stage { border-top: 2px solid hsl(var(--border)); border-radius: 0 0 6px 6px; padding: 10px 8px; background: hsl(var(--muted) / .5); }
@@ -171,7 +175,7 @@
   .research-paper .prose table { display: block; overflow-x: auto; }
   .research-paper .prose pre { white-space: pre-wrap; overflow-wrap: anywhere; }
   .research-evidence { border-top: 2px solid hsl(var(--primary)); background: hsl(var(--muted) / .3); padding: 20px; min-width: 0; }
-  .research-evidence .prose { font-size: 12px; }
+  .research-evidence .prose { font-size: calc(12px * var(--font-scale)); }
   .workspace-skip { position: fixed; top: -100px; left: 16px; z-index: 90; padding: 10px 16px; background: hsl(var(--card)); }
   .workspace-skip:focus { top: 10px; }
   @media (forced-colors: active) {
@@ -181,7 +185,7 @@
   @media (max-width: 767px) {
     .workspace-content { padding: 12px 16px 20px; }
     .workspace-index { padding: 10px; }
-    .workspace-index-value { font-size: 17px; }
+    .workspace-index-value { font-size: calc(17px * var(--font-scale)); }
     .workspace-panel-head { padding: 6px 12px; }
     .research-stages { grid-template-columns: repeat(3,minmax(0,1fr)); }
   }
@@ -306,3 +310,13 @@
 @media (forced-colors: active) {
   .ai-surface, .ai-chat-trigger, .dark .ai-surface, .dark .ai-chat-trigger { background: Canvas; color: CanvasText; border-color: ButtonText; box-shadow: none; }
 }
+
+/* 字号设置:Tailwind 的 text-xs 等按 rem 跟随根字号;这里把写死 px 的任意字号也接上同一个倍数。
+   选择器用属性匹配 class 词,避免在 CSS 里转义方括号。 */
+html[data-font-scale] [class~="text-[9px]"] { font-size: calc(9px * var(--font-scale)); }
+html[data-font-scale] [class~="text-[10px]"] { font-size: calc(10px * var(--font-scale)); }
+html[data-font-scale] [class~="text-[11px]"] { font-size: calc(11px * var(--font-scale)); }
+html[data-font-scale] [class~="text-[12px]"] { font-size: calc(12px * var(--font-scale)); }
+html[data-font-scale] [class~="text-[12.5px]"] { font-size: calc(12.5px * var(--font-scale)); }
+html[data-font-scale] [class~="text-[13px]"] { font-size: calc(13px * var(--font-scale)); }
+html[data-font-scale] [class~="text-[15px]"] { font-size: calc(15px * var(--font-scale)); }

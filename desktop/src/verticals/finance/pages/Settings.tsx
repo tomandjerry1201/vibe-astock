@@ -1,4 +1,4 @@
-import { Check, Cpu, Database, KeyRound, LoaderCircle, RefreshCw, ShieldCheck, Sparkles, Terminal, Trash2, Wrench, X } from "lucide-react";
+import { Check, Cpu, Database, KeyRound, LoaderCircle, RefreshCw, ShieldCheck, Sparkles, Terminal, Trash2, Type, Wrench, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { useAiPage } from "../../../core/ai/pageContext";
@@ -13,6 +13,8 @@ import { useAiRuntime } from "@/hooks/useAiRuntime";
 import { UpdateSettingsCard } from "@/components/UpdateSettingsCard";
 import { SecContactCard } from "@/components/SecContactCard";
 import { VaImportCard } from "@/components/VaImportCard";
+import { FontScaleOptions } from "@/components/ui/FontScaleMenu";
+import { useFontScale } from "@/lib/fontScale";
 import { API_PORT } from "@/lib/brand";
 
 /**
@@ -126,6 +128,21 @@ function ActionRow(
       {msg && <span className="text-xs text-primary">{msg}</span>}
       {msgErr && <span className="text-xs text-destructive">{msgErr}</span>}
     </div>
+  );
+}
+
+/** 界面字体大小:和顶栏的字号按钮是同一份设置 */
+function FontScaleCard() {
+  const { id, set } = useFontScale();
+  return (
+    <GlassCard>
+      <div className="mb-1 flex items-center gap-2">
+        <Type className="h-4 w-4 text-primary" />
+        <h3 className="font-semibold">界面字体大小</h3>
+      </div>
+      <p className="mb-3 text-xs leading-relaxed text-muted-foreground">觉得字小了可以在这里调大。整页文字和间距一起放大，记在当前浏览器，不影响其他设备。</p>
+      <FontScaleOptions value={id} onPick={set} horizontal />
+    </GlassCard>
   );
 }
 
@@ -636,6 +653,7 @@ export function Settings() {
         </details>
       )}
 
+      <div className="mb-4"><FontScaleCard /></div>
       <div className="mb-4"><SecContactCard /></div>
       <div className="mb-4"><UpdateSettingsCard /></div>
       <div className="mb-4"><VaImportCard /></div>

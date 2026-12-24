@@ -6,6 +6,7 @@ import "./index.css";
 import { router } from "./verticals/finance/router";
 import { hydrateNotes } from "./verticals/finance/lib/notes";
 import { hydrateWatch } from "./verticals/finance/lib/watchlist";
+import { initFontScale } from "./verticals/finance/lib/fontScale";
 import { PRODUCT_NAME } from "./verticals/finance/lib/brand";
 
 /**
@@ -20,6 +21,9 @@ import { PRODUCT_NAME } from "./verticals/finance/lib/brand";
  */
 
 document.title = PRODUCT_NAME;
+
+// 读出保存的字号档位并写到根元素,首屏就按用户选的大小画
+initFontScale();
 
 const root = document.getElementById("root");
 if (!root) throw new Error("找不到 #root");
