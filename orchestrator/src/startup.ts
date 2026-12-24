@@ -107,7 +107,11 @@ export function startupChildEnvs(env: NodeJS.ProcessEnv, access: Pick<AccessToke
     const local: NodeJS.ProcessEnv = { ...env };
     delete local.VRA_REMOTE;
     delete local.VRA_PUBLIC_URL;
-    delete local.VRA_PUSH_LINK_BASE;
+    // 局域网反代部署时,通知里的链接要用 nginx 的对外地址(如 https://host/a);
+    // 本机模式仍不沿用残留值,避免把远程/旧地址带进来。
+    const lanPushBase = env.VRA_LAN === "1" && /^https?:\/\/[^\s]+$/i.test(env.VRA_PUSH_LINK_BASE ?? "")
+      ? env.VRA_PUSH_LINK_BASE!.replace(/\/+$/, "") : null;
+    if (lanPushBase) local.VRA_PUSH_LINK_BASE = lanPushBase; else delete local.VRA_PUSH_LINK_BASE;
     return { apiEnv: local, uiEnv: local };
   }
   const uiEnv: NodeJS.ProcessEnv = { ...env, VRA_REMOTE: "1", VRA_ACCESS_TOKEN: access.token };

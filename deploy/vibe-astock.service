@@ -1,0 +1,43 @@
+# Vibe AStock 守护进程(局域网 + nginx HTTPS 子路径部署)
+# 安装:
+#   sudo cp deploy/vibe-astock.service /etc/systemd/system/vibe-astock.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now vibe-astock.service
+# 查看状态 / 日志:
+#   systemctl status vibe-astock.service
+#   journalctl -u vibe-astock.service -f
+#
+# 说明:
+# - 页面前端与 API 只监听回环地址,由 nginx 的 HTTPS 443 转发 /a/;
+# - 运行前需先设置单用户登录密码:scripts/set-password --username admin;
+# - VRA_PUSH_LINK_BASE 是通知里「打开」链接用的对外地址,按实际域名/IP 与子路径修改。
+
+[Unit]
+Description=Vibe AStock workbench
+After=network-online.target nginx.service
+Wants=network-online.target
+# 常驻服务：异常退出后自动重试；显式 systemctl stop 仍会正常停止且不会自动拉起。
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=admin
+Group=admin
+WorkingDirectory=/home/admin/vibe-astock
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=NODE_ENV=production
+Environment=VRA_LAN=1
+Environment=VRA_LAN_HOST=127.0.0.1
+Environment=VRA_BASE_PATH=/a/
+Environment=VRA_PUSH_LINK_BASE=https://192.168.2.20/a
+ExecStart=/home/admin/vibe-astock/scripts/start --no-open
+Restart=always
+RestartSec=5
+# 停止时先给启动器发 SIGTERM,由它同步关闭 API 与页面;超时后 systemd 再强杀整个 cgroup。
+KillMode=mixed
+TimeoutStopSec=20
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

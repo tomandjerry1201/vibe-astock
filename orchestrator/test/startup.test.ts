@@ -165,6 +165,10 @@ test("远程模式只把口令交给页面服务器：API 进程的环境里没�
   assert.equal(startupChildEnvs({ VRA_PUSH_LINK_BASE: "https://stale.example", VRA_PUBLIC_URL: "https://stale.example" }, { token }, null).apiEnv.VRA_PUSH_LINK_BASE, undefined,
     "没给 --public-url 就不沿用残留的链接地址");
   assert.equal(startupChildEnvs({ VRA_PUSH_LINK_BASE: "https://stale.example" }, null, null).apiEnv.VRA_PUSH_LINK_BASE, undefined, "本机模式也不沿用");
+  assert.equal(startupChildEnvs({ VRA_LAN: "1", VRA_PUSH_LINK_BASE: "https://lan.example/a/" }, null, null).apiEnv.VRA_PUSH_LINK_BASE, "https://lan.example/a",
+    "局域网反代部署时保留对外地址,通知里的链接才不是 127.0.0.1");
+  assert.equal(startupChildEnvs({ VRA_LAN: "1", VRA_PUSH_LINK_BASE: "javascript:alert(1)" }, null, null).apiEnv.VRA_PUSH_LINK_BASE, undefined,
+    "非 http(s) 的链接地址不沿用");
   assert.equal(remote.apiEnv.VRA_DATA_ROOT, "/data");
   assert.equal(parent.VRA_ACCESS_TOKEN, token, "不改调用方的环境");
   assert.equal(startupChildEnvs({ VRA_PUBLIC_URL: "https://stale.example" }, { token }, null).uiEnv.VRA_PUBLIC_URL, undefined,
