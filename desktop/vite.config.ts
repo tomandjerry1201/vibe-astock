@@ -102,15 +102,32 @@ export default defineConfig({
       server.middlewares.use((req, res, next) => {
         const origin = req.headers.origin;
         const site = req.headers["sec-fetch-site"];
-        // 经 nginx 反代时外面是 https(X-Forwarded-Proto),浏览器 Origin 也是 https;不能按本地 http 比
-        const proto = String(req.headers["x-forwarded-proto"] ?? "").split(",")[0]?.trim()
-          || (server.config.server.https ? "https" : "http");
-        const sameOrigin = `${proto}://${req.headers.host}`;
-        if ((origin !== undefined && origin !== sameOrigin)
-          || (site !== undefined && site !== "same-origin" && site !== "none")) {
-          res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
-          res.end(JSON.stringify({ error: "forbidden_origin", message: "请从工作台自身页面发起请求。" }));
+        // 经 nginx 反代时外面是 https(X-Forwarded-Proto),浏览器 Origin 也是 https;不能按本地 http 比。
+        // 浏览器给了 Fetch Metadata 就按它判(同源 / 直接输入放行,跨站拒),避免 Safari 默认端口写法差异误拒。
+        if (site !== undefined) {
+          if (site !== "same-origin" && site !== "none") {
+            res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
+            res.end(JSON.stringify({ error: "forbidden_origin", message: "请从工作台自身页面发起请求。" }));
+            return;
+          }
+          next();
           return;
+        }
+        if (origin !== undefined) {
+          const proto = String(req.headers["x-forwarded-proto"] ?? "").split(",")[0]?.trim()
+            || (server.config.server.https ? "https" : "http");
+          const key = (u: URL) => `${u.protocol}//${u.hostname.toLowerCase()}:${u.port || (u.protocol === "https:" ? "443" : "80")}`;
+          let ok = false;
+          try {
+            const own = new URL(`${proto}://${req.headers.host ?? ""}`);
+            const o = new URL(origin);
+            ok = o.pathname === "/" && !o.search && !o.hash && !o.username && !o.password && key(o) === key(own);
+          } catch { ok = false; }
+          if (!ok) {
+            res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
+            res.end(JSON.stringify({ error: "forbidden_origin", message: "请从工作台自身页面发起请求。" }));
+            return;
+          }
         }
         next();
       });

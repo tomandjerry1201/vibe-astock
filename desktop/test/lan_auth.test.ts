@@ -160,6 +160,20 @@ test("单用户登录门:子路径部署(/a/)时登录页、Cookie 路径与接�
     assert.equal(ok.headers.location, "/a/settings");
     const cookie = String(ok.headers["set-cookie"]);
     assert.match(cookie, /^vibe_astock_login=v1\.\d+\.[A-Za-z0-9_-]+; Path=\/a; HttpOnly; SameSite=Lax; Max-Age=2592000; Secure$/);
+    // iOS Safari / Brave 的默认端口写法:Host 带 :443 而 Origin 不带;或 Fetch Metadata 已表明同源
+    const ios = await request(srv.port, {
+      method: "POST", path: "/a/login",
+      headers: { "Content-Type": "application/x-www-form-urlencoded", Origin: "https://192.168.2.20", Host: "192.168.2.20:443",
+        "X-Forwarded-Proto": "https", "Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "navigate" },
+      body: "username=admin&password=test-password-123",
+    });
+    assert.equal(ios.status, 303);
+    const noSite = await request(srv.port, {
+      method: "POST", path: "/a/login",
+      headers: { "Content-Type": "application/x-www-form-urlencoded", Origin: "https://192.168.2.20", Host: "192.168.2.20:443", "X-Forwarded-Proto": "https" },
+      body: "username=admin&password=test-password-123",
+    });
+    assert.equal(noSite.status, 303);
     const app = await request(srv.port, { path: "/a/settings", headers: { Cookie: cookieFrom(ok), Accept: "text/html", Host: "192.168.2.20" } });
     assert.equal(app.status, 200);
     const logout = await request(srv.port, { path: "/a/logout" });

@@ -65,15 +65,27 @@ function isNavigation(req: IncomingMessage): boolean {
   return /text\/html/i.test(String(req.headers.accept ?? ""));
 }
 
+function originKey(u: URL): string {
+  const port = u.port || (u.protocol === "https:" ? "443" : "80");
+  return `${u.protocol}//${u.hostname.toLowerCase()}:${port}`;
+}
+
 function sameOriginPost(req: IncomingMessage): boolean {
   const site = req.headers["sec-fetch-site"];
-  if (site !== undefined && site !== "same-origin" && site !== "none") return false;
+  // Fetch Metadata 是浏览器自己写、页面脚本改不了的:同源 / 直接输入已足够可信;
+  // iOS Safari / Brave 等对默认端口(Origin 省略 :443、Host 带 :443)的写法并不总一致,不再逐字比串。
+  if (site === "same-origin" || site === "none") return true;
+  if (site !== undefined) return false;
   const origin = req.headers.origin;
-  if (origin === undefined) return true;
+  if (origin === undefined || origin === "null") return true;
   try {
     const parsed = new URL(origin);
-    const own = String(req.headers["x-forwarded-host"] ?? req.headers.host ?? "").split(",")[0]?.trim().toLowerCase();
-    return own !== "" && parsed.host.toLowerCase() === own && (parsed.protocol === "http:" || parsed.protocol === "https:");
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    if (parsed.pathname !== "/" || parsed.search || parsed.hash || parsed.username || parsed.password) return false;
+    const ownHeader = String(req.headers["x-forwarded-host"] ?? req.headers.host ?? "").split(",")[0]?.trim();
+    if (!ownHeader) return false;
+    const own = new URL(`${parsed.protocol}//${ownHeader}`);
+    return originKey(parsed) === originKey(own);
   } catch {
     return false;
   }
