@@ -39,8 +39,28 @@ v2.0.0 起和 [Vibe Research](https://github.com/simonlin1212/Vibe-Research) 用
 - **交易日志**：每笔交易自动对上入场那天的情绪强中弱和当时板位，按情绪环境、板位、打法、是否按计划分组看胜率；风险与纪律、复查、模式卡。只存在本机，不发给 AI。
 - **230 个数据端点**（39 层），其中 14 个是短线专用：情绪读数、六张事实表、连板天梯、题材事件树、题材轮动、首板名单、涨停结构、盘中情绪、昨日梯队等；另有行情、K 线、逐笔、财务、一致预期、公告、研报、资金、龙虎榜、限售解禁、可转债、公募基金、期货与大宗、港美股、台股、新闻、中美宏观、各国利率与国债收益率、能源与航运等。
 - **六阶段个股研究（A 股、港股、美股）**：公司画像 → 财务 → 盈利预期 → 估值 → 风险 → 报告，原始数据保留来源，派生数字保留计算过程。
-- **AI 用自己的**：Claude Code、Codex、WorkBuddy 订阅，或 DeepSeek、通义千问、Kimi、MiMo 等任意兼容 Chat Completions 的模型 API。
+- **AI 用自己的**：Claude Code、Codex、WorkBuddy 订阅，或 DeepSeek、通义千问、Kimi、MiMo、OpenCode Go 订阅等任意兼容 Chat Completions 的模型 API。
 - **Windows、macOS、Linux 都能运行**；也可以装在 macOS / Linux 云端电脑上，用带访问口令的链接远程打开。
+
+---
+
+## 关于本仓库
+
+本仓库是基于上游 [Vibe AStock](https://github.com/simonlin1212/vibe-astock) 二次开发的自有工作台（上游 v2.0.0 起底座来自 [Vibe Research](https://github.com/simonlin1212/Vibe-Research)）。研究框架、方法论、取数脚本与计算约定继续跟随上游；在此基础上按自己的使用场景维护以下差异：
+
+- **AI 接入**：新增 **OpenCode Go 订阅**（OpenCode Console 个人 API Key + OpenAI 兼容端点，自动补齐 `x-opencode-session` 与产品 User-Agent）。
+- **联网搜索**：支持在「接入 AI」页填写 **Exa API Key**（或使用 `VRA_EXA_API_KEY`），用自己的 Exa 账号额度联网搜索；未填沿用免 key 公共通道。
+- **访问控制**：局域网模式加入**单用户登录**（scrypt 密码哈希 + HttpOnly 签名 Cookie，登录页不显示产品名或站点类型信息），未设置密码不会对外监听。
+- **部署方式**：支持**子路径挂载与 HTTPS 反向代理**（`VRA_BASE_PATH=/a/`，配合 nginx 由 443 转发 `/a/`，页面服务器只监听回环）。
+
+上游同步方式：
+
+```bash
+git fetch upstream
+git merge upstream/main
+```
+
+上游的版权、许可与原有说明见 [LICENSE](LICENSE)、[NOTICE](NOTICE) 与 [CHANGELOG.md](CHANGELOG.md)；上游发行包与产品内版本检查仍沿用上游 Releases 配置。
 
 ---
 
@@ -364,6 +384,7 @@ A 股最多查 30 只，持有的优先。某个来源没取到会列在「没�
 - **Claude Code**：用 claude.ai 订阅登录后，设置页会自动检测；API key、Bedrock、Vertex 登录不算订阅。
 - **WorkBuddy / CodeBuddy**：装好并登录 WorkBuddy 桌面版就能直接识别，不用重复安装或登录；Windows 上装在别的盘或自定义文件夹，也会从「已安装的程序」登记或正在运行的 WorkBuddy 里找到。没有桌面版时，运行 `npm install -g @tencent-ai/codebuddy-code`，再运行 `codebuddy` 登录。仍找不到时（卡片显示「未安装」），先打开 WorkBuddy 再点「重新检测」，或在 WorkBuddy 卡片里填它的安装文件夹，或在启动前设环境变量 `CODEBUDDY_BIN`。
 - **模型 API**：「接入 AI」→「API 接入」，选供应商，填 API 地址、模型名和 key，点「测试并保存」。
+- **OpenCode Go 订阅**：在 OpenCode Console（`opencode.ai/console`）订阅 Go / Go Plus / Go Teams 并创建个人 API Key（`oc_sk_…`），然后到「接入 AI」→「API 接入」选「OpenCode Go 订阅」填入 key。默认模型 `deepseek-v4.1-flash`，可改成 `kimi-k3` 等任意 OpenCode Go 模型 id。
 
 本机状态不明确时，运行 `scripts/doctor`（Windows 为 `scripts\doctor.ps1`）查看修复提示。
 
@@ -377,16 +398,17 @@ A 股最多查 30 只，持有的优先。某个来源没取到会列在「没�
 - WorkBuddy 自带的旧版 CLI 如果没有「禁止会话落盘」参数，整次回答会改在一次性临时目录里运行，结束后删除。
 - 订阅的每次对话都会启动对应的本机 CLI，不承诺固定响应时间。
 - API 模式的 key 保存在当前浏览器的本机 `localStorage`，方便下次直接使用；它不是系统钥匙串，也不承诺加密，只建议在可信的个人电脑上使用，共享电脑用完请主动清除。key 随请求发到本机后端，不写进仓库、后端配置、运行账本或日志。
-- 内置供应商模板：OpenAI、DeepSeek、通义千问、智谱 GLM、Kimi、MiMo 指向各家官方 Chat Completions 地址，另有一个未实测的 `selfhosted` 自托管占位模板。截至 2026-10-11，这些模板都还没用真实 key 跑过兼容矩阵，界面标「有模板·未实测」。未实测照样能用：结构化要求写进提示词，产物仍由产品自己校验；用真实 key 实测过的模板才标「已实测」。
+- 内置供应商模板：OpenAI、DeepSeek、通义千问、智谱 GLM、Kimi、MiMo、OpenCode Go 指向各家官方 Chat Completions 地址，另有一个未实测的 `selfhosted` 自托管占位模板。截至 2026-10-11，这些模板都还没用真实 key 跑过兼容矩阵，界面标「有模板·未实测」。未实测照样能用：结构化要求写进提示词，产物仍由产品自己校验；用真实 key 实测过的模板才标「已实测」。
 - 出现重新连接提示时，按页面上的具体错误处理（未登录、登录失效或连接测试没通过），不要都当成订阅过期。
 
 详细说明见 [docs/model-access.md](docs/model-access.md) 和 [providers/README.md](providers/README.md)。
 
-**局域网访问**（可选，默认关闭）：从仓库根目录运行 `VRA_LAN=1 bash scripts/start`；Windows PowerShell
-先设置 `$env:VRA_LAN="1"`，再运行 `scripts/start.ps1`。只开放前端，后端仍绑定回环地址；
+**局域网访问**（可选，默认关闭）：先设置一个单用户登录密码，再从仓库根目录运行
+`VRA_LAN=1 bash scripts/start`；Windows PowerShell 先运行 `node orchestrator\src\set_password.ts --username admin`，
+再设置 `$env:VRA_LAN="1"` 后运行 `scripts/start.ps1`。只开放前端，后端仍绑定回环地址；
 后端已启动时也可运行 `VRA_LAN=1 npm run dev --prefix desktop`。
-**仅限受信任的局域网**：这是单用户工作台共享，不是账号隔离，网络内能访问端口的人都能操作。
-HTTP 不加密，API key、研究资料和交易记录可能明文传输；不要暴露到公网，也不要在不可信网络开启。
+**单用户登录**：局域网模式必须先运行 `scripts/set-password --username admin` 设置用户名和密码（密码只保存 scrypt 哈希到 `.local/auth.json`，权限 0600；未设置密码时拒绝对外监听/访问）。未登录访问页面会跳到 `/login`（登录页只显示登录表单，不出现产品名或站点类型），接口返回 401；登录后由 HttpOnly 签名 Cookie 保持 30 天，访问 `/logout` 可退出，重新运行 `scripts/set-password` 会让旧会话全部失效。经 nginx 反代到子路径时可用 `VRA_LAN=1 VRA_LAN_HOST=127.0.0.1 VRA_BASE_PATH=/a/ scripts/start --no-open`，页面与接口都在 `https://<host>/a/` 下，由 nginx 用 HTTPS 转发，不再对外放行 5940。
+**仍建议仅在受信任的局域网开启**：这是单用户工作台，只有一个账号，没有多用户权限隔离；HTTP 不加密，API key、研究资料和交易记录可能明文传输；不要暴露到公网，也不要在不可信网络开启。
 代理先校验浏览器同源，再归一化 Origin；远程模型地址仍须 HTTPS，本机模型可用回环 HTTP。
 详见[模型接入与局域网边界](docs/model-access.md#5-自托管模型局域网与远程访问)。
 
@@ -411,7 +433,7 @@ HTTP 不加密，API key、研究资料和交易记录可能明文传输；不�
 Windows（PowerShell / CMD）：
 
 ```bat
-git clone https://github.com/simonlin1212/vibe-astock.git vibe-astock
+git clone https://github.com/tomandjerry1201/vibe-astock.git vibe-astock
 cd vibe-astock
 scripts\setup-windows.cmd
 scripts\start.cmd
@@ -420,7 +442,7 @@ scripts\start.cmd
 macOS / Linux：
 
 ```bash
-git clone https://github.com/simonlin1212/vibe-astock.git vibe-astock
+git clone https://github.com/tomandjerry1201/vibe-astock.git vibe-astock
 cd vibe-astock
 scripts/setup
 scripts/start

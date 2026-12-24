@@ -39,10 +39,30 @@ From v2.0.0 it shares one foundation with [Vibe Research](https://github.com/sim
 - **Trade journal**: each trade is matched automatically to that day's sentiment (strong / middling / weak) and where the stock stood, with win rates by sentiment, board, playbook, and whether it followed the plan; plus risk & discipline, review, and playbook cards. It stays on your machine and never goes to the AI.
 - **230 data endpoints** (39 layers), 14 of them built for short-term work: sentiment readings, six fact tables, the board ladder, the theme tree, theme rotation, first-board names, limit-up structure, intraday sentiment, yesterday's ladder, and more; the rest cover quotes, candles, tick trades, financial statements, consensus, filings, reports, fund flows, the dragon-tiger list, lock-up expiries, convertible bonds, mutual funds, futures and commodities, Hong Kong, US, and Taiwan stocks, news, China and US macro data, policy rates and government bond yields by country, energy and shipping, and more.
 - **Six-stage company research (A-shares, Hong Kong, US)**: company profile → financials → earnings expectations → valuation → risk → report. Raw data keeps its source; derived figures keep their calculations.
-- **Bring your own AI**: a Claude Code, Codex, or WorkBuddy subscription, or any Chat Completions–compatible model API such as DeepSeek, Qwen, Kimi, or MiMo.
+- **Bring your own AI**: a Claude Code, Codex, or WorkBuddy subscription, or any Chat Completions–compatible model API such as DeepSeek, Qwen, Kimi, MiMo, or an OpenCode Go subscription.
 - **Runs on Windows, macOS, and Linux**; it can also run on a macOS / Linux cloud computer and be opened remotely through a link with an access token.
 
 The product UI is in Chinese.
+
+---
+
+## About this repository
+
+This repository is a self-maintained workbench forked from upstream [Vibe AStock](https://github.com/simonlin1212/vibe-astock) (whose v2.0.0+ foundation comes from [Vibe Research](https://github.com/simonlin1212/Vibe-Research)). The research framework, methodology, data scripts, and calculation conventions continue to follow upstream; this fork maintains the following differences for our own use:
+
+- **AI access**: adds an **OpenCode Go subscription** provider (OpenCode Console personal API key + OpenAI-compatible endpoint, with `x-opencode-session` and product User-Agent sent automatically).
+- **Web search**: lets you enter an **Exa API key** on the Connect AI page (or use `VRA_EXA_API_KEY`) so web search uses your own Exa account; without one it keeps using the free public channel.
+- **Access control**: adds **single-user login** to LAN mode (scrypt password hash + HttpOnly signed cookie; the login page shows no product name or site-type hints), and refuses to listen without a configured password.
+- **Deployment**: supports **subpath mounting and HTTPS reverse proxy** (`VRA_BASE_PATH=/a/` behind nginx on port 443, with the page server bound to loopback only).
+
+Syncing with upstream:
+
+```bash
+git fetch upstream
+git merge upstream/main
+```
+
+Upstream copyright, license, and original documentation are in [LICENSE](LICENSE), [NOTICE](NOTICE), and [CHANGELOG.md](CHANGELOG.md); upstream portable packages and the in-app update check still use upstream Releases configuration.
 
 ---
 
@@ -365,6 +385,7 @@ See [datasources/CATALOG.md](datasources/CATALOG.md) for the endpoint catalog.
 - **Claude Code**: once signed in with a claude.ai subscription, Settings detects it automatically. API-key, Bedrock, and Vertex logins do not count as a subscription.
 - **WorkBuddy / CodeBuddy**: an installed, signed-in WorkBuddy desktop app is detected directly, with no second installation or login. On Windows, an install on another drive or in a custom folder is also found through the installed-programs registry or a running WorkBuddy. Without the desktop app, run `npm install -g @tencent-ai/codebuddy-code`, then run `codebuddy` once to sign in. If WorkBuddy still is not found (the card shows "not installed"), open WorkBuddy and click **Recheck**, or enter its installation folder on the WorkBuddy card, or set `CODEBUDDY_BIN` before starting.
 - **Model API**: open **Connect AI → API access**, choose a provider, enter the API base URL, model name, and key, then click **Test and save**.
+- **OpenCode Go subscription**: subscribe to Go / Go Plus / Go Teams in the OpenCode Console (`opencode.ai/console`) and create a personal API key (`oc_sk_…`), then choose **OpenCode Go subscription** under **Connect AI → API access** and enter the key. The default model is `deepseek-v4.1-flash`; change it to any OpenCode Go model id such as `kimi-k3`.
 
 If the local status is unclear, run `scripts/doctor` (or `scripts\doctor.ps1` on Windows) for an actionable diagnosis.
 
@@ -378,16 +399,23 @@ If the local status is unclear, run `scripts/doctor` (or `scripts\doctor.ps1` on
 - If WorkBuddy bundles an older CLI without a no-session-persistence flag, the entire answer runs under a disposable temporary home that is deleted afterward.
 - Each subscription chat starts the corresponding local CLI; response times are not guaranteed.
 - In API mode, the key persists in the current browser profile's local `localStorage` so it does not need to be entered again. It is not an OS keychain and encryption is not guaranteed, so use it only on a trusted personal computer and clear it after use on a shared machine. It is sent to the local backend per request and is not written to the repository, backend configuration, run ledger, or logs.
-- Built-in provider templates: OpenAI, DeepSeek, Qwen, Zhipu GLM, Kimi, and MiMo point to each vendor's official Chat Completions endpoint, plus an untested `selfhosted` placeholder. As of October 11, 2026, none of these templates has been run through the compatibility matrix with a real key, so the interface marks them as "template, untested". Untested templates still work: structured-output requirements go into the prompt, and the product still validates every artifact itself. Only templates tested with a real key are marked "tested".
+- Built-in provider templates: OpenAI, DeepSeek, Qwen, Zhipu GLM, Kimi, MiMo, and OpenCode Go point to each vendor's official Chat Completions endpoint, plus an untested `selfhosted` placeholder. As of October 11, 2026, none of these templates has been run through the compatibility matrix with a real key, so the interface marks them as "template, untested". Untested templates still work: structured-output requirements go into the prompt, and the product still validates every artifact itself. Only templates tested with a real key are marked "tested".
 - If asked to reconnect, follow the specific error shown (not signed in, login expired, or the connection test failed); not every connection failure means the subscription has expired.
 
 See [docs/model-access.md](docs/model-access.md) and [providers/README.md](providers/README.md).
 
-**LAN access** (optional, off by default): from the repository root, run `VRA_LAN=1 bash scripts/start`;
-in Windows PowerShell, set `$env:VRA_LAN="1"` and run `scripts/start.ps1`. Only the UI is exposed; the backend stays on loopback.
+**LAN access** (optional, off by default): first set a single-user login password, then run `VRA_LAN=1 bash scripts/start`
+from the repository root. In Windows PowerShell, run `node orchestrator\src\set_password.ts --username admin`, then set
+`$env:VRA_LAN="1"` and run `scripts/start.ps1`. Only the UI is exposed; the backend stays on loopback.
 With the backend already running, `VRA_LAN=1 npm run dev --prefix desktop` also starts the UI.
-**Trusted LANs only**: this shares a single-user workspace, not separate accounts. Anyone who can reach the port can operate it.
-HTTP is unencrypted; API keys, research data, and your trades may travel in plaintext. Never expose this port publicly or on an untrusted network.
+**Single-user login**: LAN mode requires `scripts/set-password --username admin` before it will start or serve anything
+(the password is stored only as a scrypt hash in `.local/auth.json`, mode 0600). Unauthenticated page visits redirect to
+`/login` (a generic login form with no product name or site-type hints) and API calls return 401; a signed HttpOnly cookie
+keeps the session for 30 days, `/logout` signs out, and running `scripts/set-password` again invalidates all old sessions.
+Behind an nginx reverse proxy on a subpath, run `VRA_LAN=1 VRA_LAN_HOST=127.0.0.1 VRA_BASE_PATH=/a/ scripts/start --no-open`
+and expose only `https://<host>/a/` through nginx; do not open port 5940 externally.
+**Trusted LANs are still recommended**: this is a single-user workspace with one account, not multi-user isolation.
+HTTP is unencrypted; API keys, research data, and trades may travel in plaintext. Never expose this port publicly or on an untrusted network.
 The proxy checks the browser origin before normalizing it. Remote model endpoints still require HTTPS; loopback HTTP is supported.
 See [model access and LAN boundaries](docs/model-access.md#5-自托管模型局域网与远程访问) (Chinese).
 
@@ -412,7 +440,7 @@ See [model access and LAN boundaries](docs/model-access.md#5-自托管模型局�
 Windows (PowerShell or Command Prompt):
 
 ```bat
-git clone https://github.com/simonlin1212/vibe-astock.git vibe-astock
+git clone https://github.com/tomandjerry1201/vibe-astock.git vibe-astock
 cd vibe-astock
 scripts\setup-windows.cmd
 scripts\start.cmd
@@ -421,7 +449,7 @@ scripts\start.cmd
 macOS / Linux:
 
 ```bash
-git clone https://github.com/simonlin1212/vibe-astock.git vibe-astock
+git clone https://github.com/tomandjerry1201/vibe-astock.git vibe-astock
 cd vibe-astock
 scripts/setup
 scripts/start
