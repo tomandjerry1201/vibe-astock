@@ -1,16 +1,25 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
+import path from "node:path";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { createServer } from "vite";
+import { saveUserAuth, sessionCookiePair } from "../../orchestrator/src/user_auth.ts";
 import { UI_PORT } from "../src/verticals/finance/lib/brand.ts";
 
 test("#34 LAN 默认为关，仅同源请求可被归一化，跨站请求不得到达带 token 的代理", async () => {
   const previous = process.env.VRA_LAN;
   const previousToken = process.env.VRA_API_TOKEN;
-  process.env.VRA_API_TOKEN = "synthetic-lan-proxy-test-token";
+  const previousDataRoot = process.env.VRA_DATA_ROOT;
+  const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), "vra-lan-proxy-auth-"));
   const root = fileURLToPath(new URL("../", import.meta.url));
+  process.env.VRA_API_TOKEN = "synthetic-lan-proxy-test-token";
+  process.env.VRA_DATA_ROOT = dataRoot;
+  const auth = saveUserAuth(root, "admin", "lan-proxy-test-pass", process.env);
+  const cookie = sessionCookiePair(auth);
   let seen = 0;
   let forwardedOrigin: string | undefined;
   let forwardedToken: string | undefined;
@@ -37,19 +46,19 @@ test("#34 LAN 默认为关，仅同源请求可被归一化，跨站请求不得
         const port = (server.httpServer!.address() as { port: number }).port;
         const origin = `http://127.0.0.1:${port}`;
         assert.equal((await fetch(`${origin}/api/probe`, { method: "POST", headers: { Origin: origin,
-          "Content-Type": "application/json" }, body: "{}" })).status, 200);
+          "Content-Type": "application/json", Cookie: cookie }, body: "{}" })).status, 200);
         assert.equal(forwardedOrigin, setting === "1" ? `http://127.0.0.1:${UI_PORT}` : origin);
         assert.equal(forwardedToken, "Bearer synthetic-lan-proxy-test-token");
         if (setting === "1") {
           for (const badOrigin of ["https://evil.example", "null", `${origin}/path`, origin.replace("http:", "https:")]) {
             const before = seen;
             assert.equal((await fetch(`${origin}/api/probe`, { method: "POST", headers: {
-              Origin: badOrigin, "Content-Type": "application/json" }, body: "{}" })).status, 403);
+              Origin: badOrigin, "Content-Type": "application/json", Cookie: cookie }, body: "{}" })).status, 403);
             assert.equal(seen, before, "不允许先把请求发到后端再拒绝");
           }
           for (const site of ["cross-site", "same-site"]) {
             const before = seen;
-            assert.equal((await fetch(`${origin}/api/probe`, { headers: { Origin: origin, "Sec-Fetch-Site": site } })).status, 403);
+            assert.equal((await fetch(`${origin}/api/probe`, { headers: { Origin: origin, "Sec-Fetch-Site": site, Cookie: cookie } })).status, 403);
             assert.equal(seen, before);
           }
         }
@@ -58,6 +67,8 @@ test("#34 LAN 默认为关，仅同源请求可被归一化，跨站请求不得
   } finally {
     if (previous === undefined) delete process.env.VRA_LAN; else process.env.VRA_LAN = previous;
     if (previousToken === undefined) delete process.env.VRA_API_TOKEN; else process.env.VRA_API_TOKEN = previousToken;
+    if (previousDataRoot === undefined) delete process.env.VRA_DATA_ROOT; else process.env.VRA_DATA_ROOT = previousDataRoot;
+    fs.rmSync(dataRoot, { recursive: true, force: true });
     target.closeAllConnections();
     await new Promise<void>((resolve, reject) => target.close((err) => err ? reject(err) : resolve()));
   }

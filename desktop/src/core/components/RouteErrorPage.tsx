@@ -26,7 +26,7 @@ export function RouteErrorPage() {
           <button type="button" onClick={() => window.location.reload()} className="inline-flex items-center gap-2 rounded-lg bg-primary px-4 py-2 text-sm font-medium text-primary-foreground focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
             <RefreshCw aria-hidden="true" className="h-4 w-4" />重新加载页面
           </button>
-          <a href="/" className="rounded-lg border border-border px-4 py-2 text-sm font-medium hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">返回首页</a>
+          <a href={import.meta.env?.BASE_URL ?? "/"} className="rounded-lg border border-border px-4 py-2 text-sm font-medium hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">返回首页</a>
         </div>
       </section>
     </main>

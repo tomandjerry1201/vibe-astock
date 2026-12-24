@@ -1,4 +1,5 @@
 import type { RunListItem, ResearchStatus } from "../lib/backend";
+import { APP_BASE } from "../lib/base";
 import { Loader2, Trash2 } from "lucide-react";
 
 export const STATUS: Record<string, string> = {
@@ -45,6 +46,6 @@ export function ResearchFailureNotice({ failure }: { failure: NonNullable<Resear
     <p className="font-medium">{failure.message}</p>
     <p className="mt-1 text-muted-foreground">{failure.action}</p>
     <p className="mt-1 text-xs text-muted-foreground">已落盘资料保留在本次运行中；重新发起会建立新运行，不是从断点续跑。</p>
-    <a href="/settings" className="mt-2 inline-block text-primary underline underline-offset-4">检查 AI 接入设置</a>
+    <a href={`${APP_BASE}settings`} className="mt-2 inline-block text-primary underline underline-offset-4">检查 AI 接入设置</a>
   </div>;
 }

@@ -4,6 +4,7 @@ import { Layout } from "@/components/layout/Layout";
 import { Home } from "@/pages/Home";
 import { Settings } from "@/pages/Settings";
 import { movedUrl } from "@/lib/nav";
+import { ROUTER_BASENAME } from "@/lib/base";
 
 /** 搬了家的旧地址（收藏的书签、旧提醒里的链接）：带着原来的查询参数跳到新页面 */
 function Moved({ to, tab }: { to: string; tab?: string }) {
@@ -49,4 +50,4 @@ export const router = createBrowserRouter([
       { path: "/portfolio", element: <Moved to="/my-stocks" tab="hold" /> },
     ],
   },
-]);
+], { basename: ROUTER_BASENAME });

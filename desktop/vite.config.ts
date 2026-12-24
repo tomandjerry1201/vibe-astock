@@ -5,17 +5,25 @@ import path from "node:path";
 import react from "@vitejs/plugin-react";
 import { defineConfig, type ProxyOptions } from "vite";
 import { apiTokenPath } from "./vite-token";
+import { lanLoginMiddlewares } from "./lan-auth";
 import { remoteAccessMiddlewares } from "./remote-access";
 import { API_PORT, UI_PORT } from "./src/verticals/finance/lib/brand";
+import { basePathFromEnv } from "../orchestrator/src/base_path.ts";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..");
-// 上游 #34：仅用户显式开启时监听所有网卡；这不是多用户登录或公网部署方案。
+// 页面挂载路径:默认 `/`;nginx 子路径反代时用 VRA_BASE_PATH=/a/。
+const basePath = basePathFromEnv(process.env);
+// 上游 #34：仅用户显式开启时监听所有网卡；局域网/反代模式另加单用户登录门(lan-auth.ts)。
+// VRA_LAN=1 默认监听所有网卡;nginx 只转发本机回环时可用 VRA_LAN_HOST=127.0.0.1 收回到回环。
 const lan = process.env.VRA_LAN === "1";
+const lanHost = (process.env.VRA_LAN_HOST ?? "").trim() || "0.0.0.0";
 // 远程访问模式(scripts/start --remote，给云端 Agent 部署后发链接给使用者)：先打包，再由 vite preview 对外，
 // 每个请求都要过访问口令(见 remote-access.ts)。不把开发服务器直接暴露到公网。
 const remote = process.env.VRA_REMOTE === "1";
 const remoteGate = remote ? remoteAccessMiddlewares(process.env.VRA_ACCESS_TOKEN, { publicUrl: process.env.VRA_PUBLIC_URL || null }) : [];
+const lanGate = lan && !remote ? lanLoginMiddlewares({ repoRoot, env: process.env }) : [];
+const devGate = remote ? remoteGate : lanGate;
 
 /** 启动器选好的端口经环境变量传进来（见 orchestrator/src/startup_ports.ts）；没给就用 brand 里的默认端口 */
 function envPort(name: string, fallback: number): number {
@@ -48,11 +56,13 @@ function apiToken(): string {
   return "";
 }
 
+const apiPrefix = `${basePath}api`;
+const apiPrefixRe = new RegExp(`^${apiPrefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=/|$)`);
 const apiProxy: Record<string, ProxyOptions> = {
-  "/api": {
+  [apiPrefix]: {
     target: `http://127.0.0.1:${apiPort}`,
     changeOrigin: false,
-    rewrite: (p) => p.replace(/^\/api/, ""),
+    rewrite: (p) => p.replace(apiPrefixRe, "") || "/",
     configure(proxy) {
       proxy.on("proxyReq", (proxyReq) => {
         // LAN / 远程请求已经通过前置同源检查，此处才归一化为后端认可的回环 Origin。
@@ -82,7 +92,7 @@ export default defineConfig({
     name: "vra-remote-access",
     // 直接在钩子里 use 的中间件排在 Vite 自己的静态文件与代理之前：没过口令什么都拿不到。
     configurePreviewServer(server) { for (const m of remoteGate) server.middlewares.use(m); },
-    configureServer(server) { for (const m of remoteGate) server.middlewares.use(m); },
+    configureServer(server) { for (const m of devGate) server.middlewares.use(m); },
   }, {
     name: "vra-lan-origin-guard",
     configureServer(server) {
@@ -92,7 +102,10 @@ export default defineConfig({
       server.middlewares.use((req, res, next) => {
         const origin = req.headers.origin;
         const site = req.headers["sec-fetch-site"];
-        const sameOrigin = `${server.config.server.https ? "https" : "http"}://${req.headers.host}`;
+        // 经 nginx 反代时外面是 https(X-Forwarded-Proto),浏览器 Origin 也是 https;不能按本地 http 比
+        const proto = String(req.headers["x-forwarded-proto"] ?? "").split(",")[0]?.trim()
+          || (server.config.server.https ? "https" : "http");
+        const sameOrigin = `${proto}://${req.headers.host}`;
         if ((origin !== undefined && origin !== sameOrigin)
           || (site !== undefined && site !== "same-origin" && site !== "none")) {
           res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
@@ -106,9 +119,10 @@ export default defineConfig({
   // 🔴 `@` 指向**垂类包**而不是 src:上游 UI 里写的是 `@/components`、`@/lib`、`@/data`,
   //    我们把它整套放进 verticals/finance/,别名这么指,上游代码一行都不用改。
   resolve: { alias: { "@": path.resolve(here, "src/verticals/finance") } },
+  base: basePath,
   server: {
     // 🔴 必须写死 IPv4:默认 localhost 在本机解析成 [::1],而后端绑的是 127.0.0.1,对不上会 502
-    host: lan ? "0.0.0.0" : "127.0.0.1",
+    host: lan ? lanHost : "127.0.0.1",
     port: uiPort,
     // 端口由启动器先选好（默认见 brand，被占时它换好再传进来），打开的就是这个地址；
     // 这里被占用时必须明确失败，不能静默漂到下一个端口让用户看到旧页面。

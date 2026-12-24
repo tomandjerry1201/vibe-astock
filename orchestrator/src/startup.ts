@@ -12,6 +12,8 @@ import { fileURLToPath } from "node:url";
 import { ensureAccessToken, isPlainRemoteHttp, normalizePublicUrl, type AccessToken } from "./access_token.ts";
 import { readConfiguredDataRoot, resolveDataRoot } from "./data_root.ts";
 import { ACCESS_COOKIE, PRODUCT_NAME } from "./brand.ts";
+import { loadUserAuth, sessionCookiePair } from "./user_auth.ts";
+import { basePathFromEnv } from "./base_path.ts";
 import { chooseStartupPorts, DEFAULT_API_PORT, DEFAULT_UI_PORT, portRequestFrom, takePortArgs, type PortChoice } from "./startup_ports.ts";
 
 export interface StartupArgs {
@@ -293,6 +295,13 @@ export async function runStartup(
   if (missing.length > 0) {
     throw new Error(`还没有完成安装（缺少:${missing.join("、")}）。请先运行 scripts/setup${args.prebuilt ? "；用 --prebuilt 还要先在 desktop 目录运行 npm run build" : ""}。`);
   }
+  // 局域网模式对外开放页面:必须先有单用户登录密码,没设置就拒绝启动,不能裸奔
+  const lanAuth = !args.remote && env.VRA_LAN === "1" ? loadUserAuth(repoRoot, env) : null;
+  if (!args.remote && env.VRA_LAN === "1" && !lanAuth) {
+    throw new Error("局域网访问模式（VRA_LAN=1）需要先设置单用户登录密码：在项目根目录运行 scripts/set-password --username admin，设置后再启动。");
+  }
+  const lanCookie = lanAuth ? sessionCookiePair(lanAuth) : null;
+  const pageBase = args.remote ? "/" : basePathFromEnv(env);
   const ports = await resolveStartupPorts(args, env);
   for (const note of ports.notes) console.log(`[start] ${note}`);
 
@@ -312,7 +321,7 @@ export async function runStartup(
   });
   // 绑定策略交给 Vite 配置：默认回环；VRA_LAN=1 开放开发界面；远程模式由 vite preview 对外。API 始终只绑回环。
   // 打包好的页面（--prebuilt）本机模式也由 vite preview 提供，同样只听回环。
-  const uiBase = `http://127.0.0.1:${ports.ui}`;
+  const uiBase = `http://127.0.0.1:${ports.ui}${pageBase}`;
   const ui = access || args.prebuilt
     ? spawn(process.execPath, [viteBin, "preview"], { cwd: desktopDir, env: uiEnv, detached, stdio: "inherit" })
     : spawn("npm", ["run", "dev", "--prefix", "desktop"], { cwd: repoRoot, env: uiEnv, detached, stdio: "inherit" });
@@ -331,7 +340,7 @@ export async function runStartup(
           if (!token) return false;
           const [apiOk, uiOk] = await Promise.all([
             reachable(`http://127.0.0.1:${ports.api}/health`, { Authorization: `Bearer ${token}` }),
-            reachable(uiBase, access ? { Cookie: `${ACCESS_COOKIE}=${access.token}` } : undefined),
+            reachable(uiBase, access ? { Cookie: `${ACCESS_COOKIE}=${access.token}` } : lanCookie ? { Cookie: lanCookie } : undefined),
           ]);
           return apiOk && uiOk;
         },
@@ -343,7 +352,8 @@ export async function runStartup(
 
     const url = access ? `${uiBase}/?access=${access.token}` : uiBase;
     if (access) console.log(remoteLinkLines(access, args.publicUrl, args.rotateAccess, ports.ui).join("\n"));
-    else console.log(`\n${PRODUCT_NAME} 已启动:${url}\n按 Ctrl+C 关闭。`);
+    else if (lanAuth) console.log(`\n[${PRODUCT_NAME}] 局域网模式已启用单用户登录（用户名 ${lanAuth.username}）。`);
+    if (!access) console.log(`\n${PRODUCT_NAME} 已启动:${url}\n按 Ctrl+C 关闭。`);
     if (args.openBrowser) openBrowser(url);
     const stopOutcome = await shutdown.wait;
     if (stopOutcome.kind === "child_exit") throw new Error(stopOutcome.message);

@@ -12,6 +12,7 @@
  *    随请求发给本机后端、用完即弃(见 llmStore.ts 与「接入 AI」页)。
  */
 import { readAiRuntime, type ExecutionMode, type LlmConfig } from "./llmStore.ts";
+import { apiUrl } from "./base.ts";
 import { aiSourceName } from "./aiConnection.ts";
 import type { ImportResult } from "./importPositions.ts";
 import type { NotifyOverview } from "./notify.ts";
@@ -215,7 +216,7 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
   const agentPath = isAgentPath(path);
   let res: Response;
   try {
-    res = await fetch(`/api${path}`, {
+    res = await fetch(apiUrl(path), {
       ...init,
       headers: {
         Accept: "application/json",
