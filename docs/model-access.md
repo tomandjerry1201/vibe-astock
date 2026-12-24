@@ -17,6 +17,7 @@
 | Claude 订阅 | claude.ai 订阅用户 | 安装 Claude Code,运行 `claude` 完成 `/login` → 测试并保存 | 只认 claude.ai 订阅登录(API key / Bedrock / Vertex 不算);外壳里的 API key 环境变量不会带进 CLI,避免计费方被悄悄换掉 |
 | WorkBuddy / CodeBuddy | WorkBuddy 桌面版或 CodeBuddy Code CLI 用户 | 安装独立 CLI 并运行 `codebuddy` 登录 → 测试并保存;新版桌面版的登录借不到,能借到的旧版直接识别 | Windows 装在别的盘会从「已安装的程序」登记或运行中的 WorkBuddy 自动找到;仍找不到时在 WorkBuddy 卡片里填安装文件夹,或设环境变量 `CODEBUDDY_BIN` |
 | 模型 API | 任意 OpenAI 兼容 Chat Completions 服务(DeepSeek / 通义千问 / 智谱 GLM / Kimi / MiMo / OpenAI / 自托管…) | 浏览器「接入 AI」→「API 接入」填写;命令行用 `export <ENV_KEY>=...` + `--provider <id>` | 浏览器 key 存在本机浏览器配置,调用时才发给本机后端;命令行 / 后台默认从模板声明的环境变量读 key |
+| OpenCode Go 订阅 | 已订阅 OpenCode Go / Go Plus / Go Teams 的用户 | 在 OpenCode Console 订阅并创建个人 API Key;「接入 AI」→「API 接入」选「OpenCode Go 订阅」填 key → 测试并保存;命令行 `export OPENCODE_API_KEY=...` + `--provider opencode-go` | 走 OpenAI 兼容端点 `https://opencode.ai/inference/go/openai/v1`;普通 OpenCode Zen 的 key 不含 Go 额度;产品自动发送稳定 `x-opencode-session` 与产品 User-Agent,无需本机 `opencode` CLI 登录 |
 
 - 每种来源保存前都要先做一次真实对话测试;失败不覆盖当前已生效配置。
 - 选了哪个就用哪个:前置条件不满足(没装、没登录、缺 key)一律报错,不会悄悄换成别家。
@@ -89,6 +90,20 @@
 - 端点要支持 Chat Completions 和工具调用(function calling);只支持纯对话的端点接口 direct 模式能用,页面上的对话会失败。
 - API 地址接受 HTTPS;HTTP 只允许字面主机 `localhost`、`127.0.0.1` 或 `[::1]`(可带端口和路径,如 `http://127.0.0.1:11434/v1`)。
   不允许远程 / 局域网明文 HTTP、URL 内嵌账号密码、查询参数或片段 —— 凭据请填到 API key。
+
+#### OpenCode Go 订阅
+
+OpenCode Go 是 OpenCode Console 的订阅（Go / Go Plus / Go Teams），官方给第三方客户端提供 OpenAI 兼容的 Chat Completions 接口：
+
+1. 登录 OpenCode Console（`https://opencode.ai/console`）订阅 Go / Go Plus / Go Teams。
+2. 在 Account › Personal API keys 创建个人 API Key（`oc_sk_...`）；普通 OpenCode Zen 的 key 不含 Go 额度。
+3. 回到「接入 AI」→「API 接入」→ 选「OpenCode Go 订阅」，填入 key，点「测试并保存」。Base URL 已预填为
+   `https://opencode.ai/inference/go/openai/v1`；Model 默认 `deepseek-v4.1-flash`，可改成任意 OpenCode Go 模型 id（如 `kimi-k3`、`glm-5.4`）。
+4. 命令行 / 后台默认：`export OPENCODE_API_KEY=...` 后加 `--provider opencode-go`，或把 `provider.profile` 写成 `opencode-go`。
+
+OpenCode Go 要求每个推理请求带稳定的 `x-opencode-session` 请求头，且 User-Agent 要标识具体客户端。产品已在传输层自动补齐：
+同一段对话（页面对话、一次研究阶段尝试、一次资料转写等）共用同一个会话 ID，产品 User-Agent 为 `VibeAStock/<版本>`。
+产品还没用真实 key 跑过这家模板的兼容矩阵，所以界面标「有模板·未实测」；结构化输出暂按提示词处理。
 
 ### 命令行与后台默认
 
@@ -165,12 +180,37 @@ node orchestrator/src/run.ts --symbol 300308 --market SZ --provider deepseek --p
 
 ### 局域网工作台
 
-默认只绑定 `127.0.0.1:5940`(端口被占时启动器自动换一个并在终端说明,以打印的地址为准)。从仓库根运行 `VRA_LAN=1 bash scripts/start` 才将页面绑定所有网卡;
-Windows PowerShell 使用 `$env:VRA_LAN="1"` 后运行 `scripts/start.ps1`。后端继续只绑定回环地址(默认 `127.0.0.1:8770`);
-代理先拒绝异源 / 不合法来源,再将合法请求归一化为回环来源。默认端口被占用时换端口会在终端说明,不会静默漂移;用 `--port` / `VRA_UI_PORT` 指定的端口被占用时明确失败。
+默认只绑定 `127.0.0.1:5940`(端口被占时启动器自动换一个并在终端说明,以打印的地址为准)。先设置单用户登录密码,
+再从仓库根运行 `VRA_LAN=1 bash scripts/start` 才将页面绑定所有网卡;Windows PowerShell 先运行
+`node orchestrator\src\set_password.ts --username admin`,再设置 `$env:VRA_LAN="1"` 后运行 `scripts/start.ps1`。
+后端继续只绑定回环地址(默认 `127.0.0.1:8770`);代理先拒绝异源 / 不合法来源,再将合法请求归一化为回环来源。
+默认端口被占用时换端口会在终端说明,不会静默漂移;用 `--port` / `VRA_UI_PORT` 指定的端口被占用时明确失败。
 
-这不是多用户产品:局域网模式没有登录保护,可达该端口的人可以使用工作台、读取或修改本地资料;
-HTTP 上浏览器到后端这一跳不加密,输入的 API key 与资料有被窃听的风险。仅在受信任局域网主动开启,不对公网映射端口。
+**单用户登录**:局域网模式必须先设置一个用户名和密码(`scripts/set-password --username admin`,或把密码从 stdin 传入;
+密码只保存 scrypt 哈希在 `<数据根>/auth.json`,权限 0600,每次设置会轮换会话密钥)。未设置密码时启动器拒绝启动,
+页面与接口一律不放行。未登录访问页面会跳到 `/login`,接口返回 401,静态资源也拿不到;登录后使用 HttpOnly 的
+HMAC 签名 Cookie(默认 30 天,局域网明文 HTTP 不带 Secure),访问 `/logout` 退出登录,重新设置密码会让旧会话全部失效。
+登录失败按来源限速(10 分钟内最多 10 次)。登录页只显示登录表单与通用错误,不出现产品名或站点类型信息。
+这不是多用户产品:只有一个账号,没有多用户权限隔离;HTTP 上浏览器到后端这一跳不加密,输入的 API key 与资料有被窃听的风险。
+仅在受信任局域网主动开启,不对公网映射端口。
+
+**经 nginx 反代到子路径**:把页面收到回环、只让 nginx 用 HTTPS 暴露一个子路径时,启动时设
+`VRA_LAN=1 VRA_LAN_HOST=127.0.0.1 VRA_BASE_PATH=/a/`(登录门仍开启,但页面服务器只监听 `127.0.0.1:5940`);
+nginx 用现有 HTTPS 证书转发 `/a/`(保留 `/a/` 前缀,传 `Host`、`X-Forwarded-Proto` 与 WebSocket 升级头)。
+此时页面、接口、登录页都在 `https://<host>/a/` 下,`/a` 跳转到 `/a/`,登录 Cookie 的 Path 为 `/a` 且带 Secure;
+不要再单独对外放行 5940 端口。另设 `VRA_PUSH_LINK_BASE=https://<host>/a`(与页面地址一致),提醒推送里的「打开」链接才会指向对外地址。
+需要开机自启时可用 [`deploy/vibe-astock.service`](../deploy/vibe-astock.service) 作为 systemd 单元:
+复制到 `/etc/systemd/system/vibe-astock.service`(按实际路径 / 地址修改)、`systemctl daemon-reload`、`systemctl enable --now vibe-astock.service`;
+停止/重启用 `systemctl stop|restart vibe-astock.service`,日志用 `journalctl -u vibe-astock.service -f`。
+
+### 联网搜索与 Exa Key
+
+AI 联网搜索默认走 Exa 免 key 公共 MCP(`mcp.exa.ai/mcp`),读网页走 Jina Reader(`r.jina.ai`)。
+有自己的 Exa API Key 时,在「接入 AI」页的「联网搜索（Exa，选填）」卡片填写(只保存到 `<数据根>/exa-key.json`,权限 0600,
+只发给 Exa),或设环境变量 `VRA_EXA_API_KEY`(环境变量优先,页面不能改)。配置后联网搜索改走
+`https://api.exa.ai/search`(`x-api-key`),读网页仍走 Jina Reader;清除后回到免 key 通道。
+卡片上的「测试付费接口」会用当前生效的 Key 发一次最小搜索(`numResults=1`,消耗你 Exa 账号的少量额度),
+只返回成功、耗时和结果条数;失败时按原因提示,不显示 Key 或上游原文。
 
 ### 远程访问(部署在云端电脑上)
 
