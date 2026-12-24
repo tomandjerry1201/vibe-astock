@@ -65,7 +65,7 @@ node orchestrator/src/finance/provider_matrix.ts --provider deepseek
 例如:MiMo Token Plan 订阅换地址、阿里云百炼换业务空间专属域名、给自托管服务改端口;也可以按同样结构新增一家。
 不想写文件,也可以在「接入 AI」里选「其它 OpenAI 兼容端点」直接填 Base URL、key 和模型名(这种来源始终按「未实测」处理)。
 
-## 产品自带模板(2026-10-07 按官方文档核对)
+## 产品自带模板(2026-10-07 按官方文档核对;`opencode-go` 于 2026-12-24 补充核对)
 
 | id | 默认模型 | key 变量 | 要点 |
 |---|---|---|---|
@@ -74,6 +74,7 @@ node orchestrator/src/finance/provider_matrix.ts --provider deepseek
 | `kimi` | `kimi-k3` | `MOONSHOT_API_KEY` | 产品不传推理强度 ⇒ 按默认 max 跑,更准但更慢、更费 token |
 | `mimo` | `mimo-v2.6-flash` | `MIMO_API_KEY` | v2.5 系列 2026-10-21 下线;Token Plan 订阅要换地址 |
 | `openai-api` | `gpt-5.4` | `OPENAI_API_KEY` | v2 起改名(旧 id `openai` 停用,写了会报错指路);从 GPT-5.4 起 Chat Completions 只在推理强度 none 时能调工具;要用推理模型请改选「Codex 订阅」 |
+| `opencode-go` | `deepseek-v4.1-flash` | `OPENCODE_API_KEY` | OpenCode Go 订阅：在 OpenCode Console 订阅 Go / Go Plus / Go Teams 后创建个人 API Key(`oc_sk_...`)；请求必须带稳定的 `x-opencode-session`（产品已自动补齐）与具体客户端 User-Agent；普通 Zen 的 key 不含 Go 额度 |
 | `qwen` | `qwen3.8-max` | `DASHSCOPE_API_KEY` | 北京地域通用域名;key 分地域 |
 | `selfhosted` | (留空,自己填) | `SELFHOSTED_API_KEY` | Ollama 默认地址;模型必须支持 function calling |
 

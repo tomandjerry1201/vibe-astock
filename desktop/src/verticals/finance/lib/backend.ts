@@ -311,6 +311,12 @@ export const backend = {
   setSecContact: (contact: string | null) => call<SecContactStatus>("/settings/sec-contact", {
     method: "POST", body: JSON.stringify({ contact }),
   }),
+  /** 联网搜索 Exa API Key(选填):只回来源和打码后的样子 */
+  exaKey: () => call<ExaKeyStatus>("/settings/exa-key"),
+  /** 保存 Exa API Key;null = 清除(回到 Exa 免 key 公共接口) */
+  setExaKey: (apiKey: string | null) => call<ExaKeyStatus>("/settings/exa-key", {
+    method: "POST", body: JSON.stringify({ apiKey }),
+  }),
   reports: () => call<{
     id: string; name: string; size: number; ext: string; ts: number; uploaded_at: string;
     chars: number; pages: number | null; truncated: boolean; symbols: string[];
@@ -709,6 +715,15 @@ export interface SecContactStatus {
   /** 打码后的样子,如「Z*** S*** z***@example.com」;没填为 null */
   masked: string | null;
   /** 格式对不对(环境变量是部署者自己写的,可能不对) */
+  valid: boolean;
+}
+
+export interface ExaKeyStatus {
+  /** env = 环境变量 VRA_EXA_API_KEY 指定(页面不能改);saved = 设置页保存的;none = 没填 */
+  source: "env" | "saved" | "none";
+  /** 打码后的样子;没填为 null */
+  masked: string | null;
+  /** 格式对不对(环境变量设了但格式不对时 valid=false) */
   valid: boolean;
 }
 

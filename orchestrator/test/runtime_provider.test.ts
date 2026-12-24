@@ -281,3 +281,17 @@ test("模板清单来自磁盘;产品自带模板都过得了 v2 契约(带占�
     assert.ok(c === "(没抛)" || c === "needs_base_url", `产品模板 ${id} 解析失败:${c}`);
   }
 });
+
+test("OpenCode Go 模板:走 OpenCode Go 的 OpenAI 兼容端点,key 放 OPENCODE_API_KEY,默认模型来自模板", () => {
+  const DATA = dataRoot();
+  const r = resolveRuntimeProvider(REPO, DATA, { provider: "opencode-go", apiKey: "oc_sk_fixture_key" }, BASE_ENV);
+  if (r.runtime !== "api") assert.fail("OpenCode Go 应解析成模型 API");
+  assert.equal(r.api.name, "opencode-go");
+  assert.equal(r.api.baseURL, "https://opencode.ai/inference/go/openai/v1");
+  assert.equal(r.api.model, "deepseek-v4.1-flash");
+  assert.equal(r.api.envKey, "OPENCODE_API_KEY");
+  assert.equal(r.env.OPENCODE_API_KEY, "oc_sk_fixture_key");
+  assert.equal(r.api.verified, false, "没有 direct 段 = 未实测");
+  const override = resolveRuntimeProvider(REPO, DATA, { provider: "opencode-go", apiKey: "k", model: "kimi-k3" }, BASE_ENV);
+  assert.equal(override.runtime === "api" && override.api.model, "kimi-k3", "模型名可由用户覆盖");
+});

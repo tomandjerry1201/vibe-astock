@@ -577,14 +577,47 @@ def test_fetch_page_carries_raw_and_checksum(monkeypatch):
 def test_configured_key_never_breaks_the_free_path(monkeypatch):
     """🔴 配了 key 却选中**未注册**的通道 → 报"未知通道",等于"配了 key 反而不能用",
     与"零配置优先、可选升级"完全相反。自动选通道只许选已注册的。"""
-    env = {"VRA_EXA_API_KEY": "sk-configured-but-not-wired"}
+    env = {"VRA_TAVILY_API_KEY": "configured-but-not-wired"}
     assert retrieval._pick_search(env) == "exa_free"
-    assert retrieval.available_upgrades(env) == ["exa"]          # 仍如实报告"可升级"
-    retrieval.register_search_provider("exa_key", lambda q, n, e: [{"title": "K", "url": "https://k/1"}])
+    assert retrieval.available_upgrades(env) == ["tavily"]        # 仍如实报告"可升级"
+    retrieval.register_search_provider("tavily_key", lambda q, n, e: [{"title": "K", "url": "https://k/1"}])
     try:
-        assert retrieval._pick_search(env) == "exa_key"          # 接上之后才切过去
+        assert retrieval._pick_search(env) == "tavily_key"       # 接上之后才切过去
     finally:
-        retrieval._SEARCH_IMPL.pop("exa_key", None)
+        retrieval._SEARCH_IMPL.pop("tavily_key", None)
+
+
+def test_exa_key_uses_user_api_when_configured(monkeypatch):
+    """配了 VRA_EXA_API_KEY 就自动选 exa_key(已注册),没配仍走 exa_free。"""
+    env = {"VRA_EXA_API_KEY": "exa-test-key-0123456789"}
+    assert retrieval._pick_search(env) == "exa_key"
+    assert retrieval._pick_search({}) == "exa_free"
+
+
+def test_exa_key_maps_highlights_and_raw_ref(monkeypatch):
+    class FakeResp:
+        status_code = 200
+        _vra_raw_ref = "raw/exa.json"
+        def json(self):
+            return {"results": [
+                {"title": "T1", "url": "https://example.com/1", "highlights": ["片段A", "片段B"]},
+                {"title": "T2", "url": "https://example.com/2", "text": "正文", "highlights": "bad"},
+                {"url": "https://example.com/3"},
+                "bad-row",
+            ]}
+    seen = {}
+    def fake_post(url, **kw):
+        seen["url"], seen["kw"] = url, kw
+        return FakeResp()
+    import sources._http as http_mod
+    monkeypatch.setattr(http_mod, "http_post", fake_post)
+    rows = retrieval._exa_key("query", 5, {"VRA_EXA_API_KEY": "exa-secret-key-0123456789"})
+    assert seen["url"] == "https://api.exa.ai/search"
+    assert seen["kw"]["headers"]["x-api-key"] == "exa-secret-key-0123456789"
+    assert seen["kw"]["json_body"]["numResults"] == 5
+    assert rows[0] == {"title": "T1", "url": "https://example.com/1", "snippet": "片段A\n片段B", "raw_ref": "raw/exa.json"}
+    assert rows[1]["snippet"] == "正文"
+    assert len(rows) == 3
 
 
 def test_firecrawl_not_reported_twice():

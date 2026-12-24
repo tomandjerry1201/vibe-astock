@@ -26,7 +26,7 @@ const base = (extra: Record<string, unknown> = {}) => ({
 
 test("产品模板:全部过 v2 契约,只描述 Chat Completions 端点,不残留旧引擎字段,不含密钥", () => {
   const ids = listProviderIds(REPO, path.join(REPO, ".local"));
-  for (const must of ["openai-api", "deepseek", "qwen", "glm", "kimi", "mimo"]) assert.ok(ids.includes(must), `缺模板 ${must}:${ids.join(",")}`);
+  for (const must of ["openai-api", "deepseek", "qwen", "glm", "kimi", "mimo", "opencode-go"]) assert.ok(ids.includes(must), `缺模板 ${must}:${ids.join(",")}`);
   for (const id of ids) {
     const raw = fs.readFileSync(path.join(REPO, "providers", `${id}.json`), "utf8");
     // 带占位符的模板 loadProviderProfile 会按设计拒绝(下一条验),这里补上占位再校验模板本身是否自洽

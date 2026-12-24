@@ -11,9 +11,13 @@
  *    (ProgressReporter 已有)。流式会带来 SSE 分帧、断流重试、tool_calls 跨 delta 拼接三类复杂度,
  *    而它们只有在"要让用户看到字一个个出来"时才值得。
  */
+import { randomUUID } from "node:crypto";
+
 import { maskKnownSecret } from "../agent_runner.ts";
+import { PRODUCT_NAME } from "../brand.ts";
 import { NON_PUBLIC_CODE, publicOnlyPost } from "../net_guard.ts";
 import { remotePageBaseUrlError } from "../runtime_provider.ts";
+import { productVersion } from "../version.ts";
 
 /** 一条对话消息。`tool` 角色用于把工具执行结果喂回模型。 */
 export interface ChatMessage {
@@ -53,6 +57,13 @@ export interface ChatRequest {
   baseURL: string;
   apiKey: string;
   model: string;
+  /** 模板 id(如 opencode-go);用来按来源补上协议要求的请求头,不影响请求地址 */
+  provider?: string;
+  /**
+   * 同一段对话内保持稳定的会话 ID(OpenCode Go 要求放进 `x-opencode-session`)。
+   * 不传时由传输层按请求生成一个;需要多轮 / 多次请求视为同一对话的调用方应显式传入。
+   */
+  sessionId?: string;
   messages: (ChatMessage | ChatMultimodalMessage)[];
   tools?: ChatFunctionSpec[];
   /** 服务端结构化输出约束;provider 不支持时由调用方改走提示词,**不要在这里静默丢掉** */
@@ -133,6 +144,7 @@ export function scrubSecrets(text: string, apiKey?: string): string {
   // (上游会把它拼进 invalid_<key> 这类标识)。正文类文本仍走 maskKnownSecret 的整词规则。
   if (apiKey) for (const form of new Set([apiKey, JSON.stringify(apiKey).slice(1, -1)])) out = out.split(form).join("***");
   out = out.replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, "sk-***");
+  out = out.replace(/\boc_sk_[A-Za-z0-9_-]{8,}\b/g, "oc_sk_***");
   out = out.replace(/(Bearer\s+)[A-Za-z0-9._-]{12,}/gi, "$1***");
   return out;
 }
@@ -203,6 +215,28 @@ function joinUrl(baseURL: string, pathname: string): string {
   return `${baseURL.replace(/\/+$/, "")}/${pathname.replace(/^\/+/, "")}`;
 }
 
+/** 新的一次性对话会话 ID(OpenCode Go 的 `x-opencode-session` 形如 `ses_...`) */
+export function newTransportSessionId(): string {
+  return `ses_${randomUUID().replace(/-/g, "")}`;
+}
+
+/** 给模型端点看的客户端标识。OpenCode Go 要求用具体客户端 UA,而不是通用 HTTP 库默认值 */
+export function modelApiUserAgent(): string {
+  return `${PRODUCT_NAME.replace(/\s+/g, "")}/${productVersion()}`;
+}
+
+/**
+ * 是不是 OpenCode Go 端点:模板 id 优先;用户把模板地址改成别的网关时按模板 id 仍算,
+ * 自填地址指向 opencode.ai 的 Go 路径时也认(产品模板与旧别名 /zen/go 都算)。
+ */
+export function isOpencodeGoRequest(req: Pick<ChatRequest, "provider" | "baseURL">): boolean {
+  if (req.provider === "opencode-go") return true;
+  try {
+    const u = new URL(req.baseURL);
+    return /(^|\.)opencode\.ai$/i.test(u.hostname) && /\/(?:inference\/go|zen\/go)(?:\/|$)/.test(u.pathname);
+  } catch { return false; }
+}
+
 /**
  * 发一轮 Chat Completions。
  *
@@ -227,7 +261,18 @@ export async function chatCompletion(req: ChatRequest): Promise<ChatReply> {
   if (req.signal?.aborted) timeout.abort();
 
   const startedAt = Date.now();
-  const headers = { "content-type": "application/json", authorization: `Bearer ${req.apiKey}` };
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    authorization: `Bearer ${req.apiKey}`,
+    // 给模型端点一个能标识具体客户端的 UA(OpenCode Go 明确要求,不用通用 HTTP 库默认值)
+    "user-agent": modelApiUserAgent(),
+  };
+  if (isOpencodeGoRequest(req)) {
+    // OpenCode Go 要求每个推理请求带稳定的会话 ID;漏了这个头会 400 MissingSessionID。
+    // 同一段对话 / 同一次阶段尝试由调用方传同一个 sessionId;只发一次的场景(探针 / 图片导入)用一次性 ID。
+    const session = String(req.sessionId ?? "").replace(/[^\x21-\x7e]/g, "").trim() || newTransportSessionId();
+    headers["x-opencode-session"] = session;
+  }
   const publicOnly = req.publicOnly ?? publicOnlyByDefault(url);
   let res: Response;
   let raw: string;

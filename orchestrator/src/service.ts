@@ -22,7 +22,7 @@ import { researchFailure } from "./research_failure.ts";
 import { runAlerts, InsufficientRunsError, type AlertDiff } from "./alerts.ts";
 import { NOFOLLOW_FLAG, nowIso, readJson, readJsonIfExists } from "./fsutil.ts";
 import { ChatError, REPLY_TRUNCATED, applyGate, chatSend as chatSendCore, llmProbe as llmProbeCore, parseHeadlineTranslationReply, prepareHeadlineTranslation, translateHeadlines as translateHeadlinesCore, type ChatTurnResult, type HeadlineTranslationResult, type LlmProbeResult } from "./chat.ts";
-import { DirectTransportError, chatCompletion } from "./engines/direct_transport.ts";
+import { DirectTransportError, chatCompletion, newTransportSessionId } from "./engines/direct_transport.ts";
 import { REQUEST_LLM_META_VAR, RUNTIME_KEY_VAR, assertExecutionMode, defaultLlm, requestLlmMeta, resolveDirectProvider, resolveRuntimeProvider, resolveSelectedRuntime, runtimeSourceFingerprint, RuntimeProviderError, templateMatrix, type LlmOverride, type DefaultSourceOptions } from "./runtime_provider.ts";
 import { DebateError, MAX_DEBATE_MESSAGE, DEBATE_TURN_TIMEOUT_MS, advanceDebate, startDebate, type DebateState } from "./debate.ts";
 import { IngestError, MAX_TOTAL_BYTES, ingestFiles as ingestFilesCore, type IngestFileInput, type IngestResult } from "./ingest.ts";
@@ -39,6 +39,7 @@ import { GuidedToolError, guidedToolTurn as guidedToolTurnCore, type GuidedToolR
 import { LocalAgentError, localSubscriptionEnv, probeClaude, probeCodeBuddy, probeCodex, saveCodeBuddyLocation, type LocalAgentStatus } from "./local_agent_runtime.ts";
 import { redact } from "./service_redact.ts";
 import { CredentialError, authEnvValue, savedCredential } from "./saved_credentials.ts";
+import { EXA_KEY_VAR } from "./search_key.ts";
 import { runMetrics, type RunMetrics } from "./run_compare.ts";
 import { AuditError, appendAudit, checkHead, formatHead, ledgerSeal, registerAudit, verifyAudit, type AuditInput, type AuditReport, type AuditSnapshot, type HeadCheck } from "./audit_chain.ts";
 import { PRODUCT_NAME } from "./brand.ts";
@@ -1725,9 +1726,13 @@ export function assistantTools(ctx: ServiceContext, llm?: LlmOverride, proposals
 }
 
 async function retrievePublicWeb(ctx: ServiceContext, input: unknown, signal: AbortSignal): Promise<unknown> {
+  // 联网搜索可填自己的 Exa API Key(设置页保存或环境变量);只交给检索子进程,不放进全局取数白名单
+  const exaKey = authEnvValue(EXA_KEY_VAR, ctx.dataRoot);
+  const extra: Record<string, string> = {};
+  if (exaKey) extra[EXA_KEY_VAR] = exaKey;
   const result = await runFetchProcess(ctx.python, ["-m", "core.retrieval_cli"], {
     cwd: path.join(ctx.repoRoot, ".agents", "skills", "data-access", "scripts"),
-    env: fetchEnv(), timeout: 90_000, input: JSON.stringify(input), signal,
+    env: fetchEnv(extra), timeout: 90_000, input: JSON.stringify(input), signal,
   });
   if (result.status !== 0) throw new ServiceError("web_retrieval_failed", "搜索或网页读取失败，请核对网址或稍后重试");
   let value: Record<string, unknown>;
@@ -1797,7 +1802,9 @@ export async function chatSend(
       let raw: Awaited<ReturnType<typeof chatCompletion>>;
       try {
         raw = await chatCompletion({
-          baseURL: provider.baseURL, apiKey: provider.apiKey, model: provider.model, timeoutMs: 120_000, signal,
+          baseURL: provider.baseURL, apiKey: provider.apiKey, model: provider.model,
+          provider: provider.name, sessionId: newTransportSessionId(),
+          timeoutMs: 120_000, signal,
           messages: [
             { role: "system", content: [
               `你在 ${PRODUCT_NAME} 的模型直连模式中回答一次性问题。`,
@@ -1937,6 +1944,7 @@ export async function translateHeadlines(
       const shaped = withOutputSchema(JSON.stringify({ items: prepared.items }), prepared.schema, provider.structuredOutput);
       const reply = await chatCompletion({
         baseURL: provider.baseURL, apiKey: provider.apiKey, model: provider.model,
+        provider: provider.name, sessionId: newTransportSessionId(),
         timeoutMs: 120_000, signal,
         messages: [
           { role: "system", content: prepared.developerInstructions },

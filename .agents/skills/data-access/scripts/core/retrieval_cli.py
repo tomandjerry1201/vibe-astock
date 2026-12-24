@@ -21,7 +21,8 @@ def retrieve(request):
             raise ValueError("invalid query")
         if type(limit) is not int or not 1 <= limit <= 10:
             raise ValueError("invalid limit")
-        return {"results": search(query, limit, provider="exa_free"), "untrusted": True}
+        # 不写死通道:配了 VRA_EXA_API_KEY 就走用户自己的 Exa API,没配走免费 Exa MCP
+        return {"results": search(query, limit), "untrusted": True}
     if request.get("action") == "read":
         if set(request) != {"action", "url"}:
             raise ValueError("unexpected fields")
