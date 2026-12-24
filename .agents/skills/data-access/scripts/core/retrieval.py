@@ -398,6 +398,44 @@ def _exa_free(query: str, n: int, _e: dict) -> list[dict]:
             for r in exa_search(query, num_results=n)]
 
 
+def _exa_key(query: str, n: int, e: dict) -> list[dict]:
+    """用户自己的 Exa API Key:POST https://api.exa.ai/search,x-api-key 认证,取回 highlights。"""
+    key = (e.get("VRA_EXA_API_KEY") or "").strip()
+    if not key:
+        raise RetrievalError("缺少 VRA_EXA_API_KEY")
+    from common import UA
+    from sources._http import http_post
+    r = http_post(
+        "https://api.exa.ai/search",
+        json_body={"query": query, "numResults": int(n), "type": "auto", "contents": {"highlights": True}},
+        headers={"x-api-key": key, "Content-Type": "application/json", "User-Agent": UA},
+        timeout=30,
+        ext="json",
+    )
+    if r.status_code >= 400:
+        raise RetrievalError(f"Exa API 返回 HTTP {r.status_code}")
+    try:
+        doc = r.json()
+    except Exception as exc:  # noqa: BLE001 — 畸形响应不把原文带出去
+        raise RetrievalError(f"Exa API 返回的不是合法 JSON({type(exc).__name__})") from None
+    raw_ref = getattr(r, "_vra_raw_ref", None)
+    rows: list[dict] = []
+    results = doc.get("results") if isinstance(doc, dict) else None
+    for it in results if isinstance(results, list) else []:
+        if not isinstance(it, dict):
+            continue
+        highlights = it.get("highlights")
+        if isinstance(highlights, list):
+            snippet = "\n".join(x for x in highlights if isinstance(x, str))
+        elif isinstance(it.get("text"), str):
+            snippet = it["text"]
+        else:
+            snippet = ""
+        rows.append({"title": str(it.get("title") or ""), "url": str(it.get("url") or ""),
+                     "snippet": snippet, "raw_ref": raw_ref})
+    return rows
+
+
 def _jina(url: str, max_chars: int, _e: dict) -> str:
     """r.jina.ai:零 key 读任意网页。⚠️ **必须带 UA**,不带会被拒(2026-08-23 实测)。"""
     import urllib.request
@@ -415,9 +453,9 @@ def _cdp_page(url: str, max_chars: int, _e: dict) -> tuple[str, str]:
     return fetch_rendered(url)              # (正文, 最终URL)
 
 
-#: 有 key 的通道**先留占位**:接哪家、按什么配额与合规级,要和端点注册表一起定,
-#: 不在这里凭空写死。没配 key 的路径完全不受影响(零配置仍然可用)。
-_SEARCH_IMPL: dict[str, Callable[[str, int, dict], list[dict]]] = {"exa_free": _exa_free}
+#: 搜索通道:免费 Exa MCP 与用户自己的 Exa API Key;Tavily / Firecrawl 仍留占位,
+#: 没接上时自动选择照旧落到 exa_free(零配置仍然可用)。
+_SEARCH_IMPL: dict[str, Callable[[str, int, dict], list[dict]]] = {"exa_free": _exa_free, "exa_key": _exa_key}
 #: 取页通道:返回正文 str,或 (正文, 最终URL) —— 后者让重定向后的出处能如实记账。
 _PAGE_IMPL: dict[str, Callable[[str, int, dict], object]] = {"jina": _jina, "cdp": _cdp_page}
 

@@ -9,12 +9,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from core import retrieval_cli as cli
 
 
-def test_search_uses_existing_zero_key_backend(monkeypatch):
+def test_search_lets_core_pick_backend(monkeypatch):
     calls = []
     monkeypatch.setattr(cli, "search", lambda *a, **kw: calls.append((a, kw)) or [{"url": "https://example.com"}])
     result = cli.retrieve({"action": "search", "query": "test", "limit": 3})
     assert result["untrusted"] is True
-    assert calls == [(("test", 3), {"provider": "exa_free"})]
+    assert calls == [(("test", 3), {})]
+
+    # 配了 VRA_EXA_API_KEY 时由 core 自动切到 exa_key,不写死免费通道
+    monkeypatch.setenv("VRA_EXA_API_KEY", "exa-test-key-0123456789")
+    from core import retrieval
+    assert retrieval._pick_search(dict(os.environ)) == "exa_key"
+    monkeypatch.delenv("VRA_EXA_API_KEY", raising=False)
+    assert retrieval._pick_search(dict(os.environ)) == "exa_free"
 
 
 @pytest.mark.parametrize("url", ["http://127.0.0.1:8765", "http://[::1]/", "file:///etc/passwd", "https://user:pass@example.com/", "https://example.com/?api_key=secret"])

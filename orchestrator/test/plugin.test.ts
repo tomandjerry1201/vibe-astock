@@ -325,6 +325,7 @@ test("列表名称来源与设置页凭据:文件名只许单层 .json,凭据 id
   rejects(plugin({ savedCredentials: [{ ...cred, id: "../x" }] }), /savedCredentials\[0\]\.id 只许小写字母、数字、连字符/);
   rejects(plugin({ savedCredentials: [{ ...cred, envVar: "lower" }] }), /envVar 必须是大写环境变量名/);
   rejects(plugin({ savedCredentials: [{ ...cred, save: undefined }] } as never), /savedCredentials\[0\]\.save 必须是函数/);
+  rejects(plugin({ savedCredentials: [{ ...cred, probe: "nope" }] } as never), /savedCredentials\[0\]\.probe 必须是函数或不提供/);
   rejects(plugin({ savedCredentials: [cred, cred] }), /savedCredentials 的 id 有重复/);
   resetPlugin();
   registerPlugin(plugin({ runNameSources: undefined, savedCredentials: undefined }));
@@ -332,7 +333,8 @@ test("列表名称来源与设置页凭据:文件名只许单层 .json,凭据 id
   resetPlugin();
   registerPlugin(FINANCE_PLUGIN);
   assert.ok(Object.isFrozen(currentPlugin().runNameSources) && Object.isFrozen(currentPlugin().savedCredentials![0]));
-  assert.deepEqual(currentPlugin().savedCredentials!.map((c) => c.id), ["sec-contact"]);
+  assert.deepEqual(currentPlugin().savedCredentials!.map((c) => c.id), ["sec-contact", "exa-key"]);
+  assert.equal(typeof currentPlugin().savedCredentials!.find((c) => c.id === "exa-key")?.probe, "function", "Exa Key 声明了付费接口测试");
 });
 
 test("__proto__ 之类的键要拒:写进普通对象会被静默吞掉,让整条配置凭空消失", () => {

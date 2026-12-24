@@ -648,6 +648,41 @@ test("HTTP API:token 必需 / 非本机 Origin 403 / 跨站 403 / 非 JSON POST 
       assert.equal((await call("GET", "/settings/sec-contact")).json && ((await call("GET", "/settings/sec-contact")).json as { source: string }).source, "saved", "填错不覆盖原来的");
       assert.deepEqual((await call("POST", "/settings/sec-contact", { contact: null })).json, { source: "none", masked: null, valid: false });
     }
+    // 设置页 Exa Key:没有 Key 明确拒;有 Key 时测试只发一次最小付费搜索,不改配置、不回传原文
+    if (!process.env.VRA_EXA_API_KEY) {
+      assert.deepEqual((await call("GET", "/settings/exa-key")).json, { source: "none", masked: null, valid: false });
+      const noKey = await call("POST", "/settings/exa-key/test", {});
+      assert.equal(noKey.code, 400);
+      assert.equal((noKey.json as { error: string }).error, "exa_key_missing");
+      const exaKey = "exa-test-key-0123456789";
+      assert.deepEqual((await call("POST", "/settings/exa-key", { apiKey: exaKey })).json, { source: "saved", masked: "exa-***6789", valid: true });
+      const seenExa: { url: string; init?: RequestInit }[] = [];
+      const realFetch = globalThis.fetch;
+      try {
+        globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+          seenExa.push({ url: String(url), init });
+          return new Response(JSON.stringify({ results: [{ title: "ok" }] }), { status: 200, headers: { "Content-Type": "application/json" } });
+        }) as typeof fetch;
+        const tested = await call("POST", "/settings/exa-key/test", {});
+        assert.equal(tested.code, 200, tested.text);
+        assert.equal((tested.json as { ok: boolean }).ok, true);
+        assert.equal((tested.json as { results: number }).results, 1);
+        assert.equal(typeof (tested.json as { duration_ms: unknown }).duration_ms, "number");
+        assert.ok(!tested.text.includes(exaKey) && !tested.text.includes("api.exa.ai"), "不回传 Key 或上游地址");
+        assert.equal(seenExa.length, 1);
+        assert.equal(seenExa[0]!.url, "https://api.exa.ai/search");
+        assert.equal((seenExa[0]!.init?.headers as Record<string, string>)["x-api-key"], exaKey);
+        assert.equal(JSON.parse(String(seenExa[0]!.init?.body)).numResults, 1);
+
+        globalThis.fetch = (async () => new Response(JSON.stringify({ error: `Invalid API key ${exaKey}` }), { status: 401 })) as typeof fetch;
+        const rejected = await call("POST", "/settings/exa-key/test", {});
+        assert.equal(rejected.code, 400);
+        assert.equal((rejected.json as { error: string }).error, "exa_key_rejected");
+        assert.ok(!rejected.text.includes(exaKey), "上游回显的 Key 不能出现在响应里");
+      } finally { globalThis.fetch = realFetch; }
+      assert.equal((await call("GET", "/settings/exa-key")).json && ((await call("GET", "/settings/exa-key")).json as { source: string }).source, "saved", "测试不改配置");
+      assert.deepEqual((await call("POST", "/settings/exa-key", { apiKey: null })).json, { source: "none", masked: null, valid: false });
+    }
     const eps = await call("GET", "/endpoints?market=US&q=yahoo");
     assert.equal(eps.code, 200);
     assert.ok((eps.json as unknown[]).length >= 1);

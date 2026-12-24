@@ -476,8 +476,9 @@ export interface RunNameSource { readonly file: string; readonly field: string; 
 
 /**
  * 设置页可以保存的一项选填凭据。
- * Core 管:`GET / POST /settings/<id>` 接口、远程访问模式下不许在页面改、只把值交给声明了 `envVar` 的端点 / 工具。
- * 垂类管:这项凭据怎么取值(环境变量和保存值谁优先)、怎么校验、怎么打码、存在哪。
+ * Core 管:`GET / POST /settings/<id>` 接口、`POST /settings/<id>/test` 连接测试入口、
+ * 远程访问模式下不许在页面改、只把值交给声明了 `envVar` 的端点 / 工具。
+ * 垂类管:这项凭据怎么取值(环境变量和保存值谁优先)、怎么校验、怎么打码、存在哪、怎么测。
  * 校验不通过时抛 `CredentialError`(saved_credentials.ts),code 与提示原样交给页面。
  */
 export interface SavedCredential {
@@ -495,6 +496,8 @@ export interface SavedCredential {
   readonly value: (dataRoot: string, env: NodeJS.ProcessEnv) => string | null;
   /** 保存;input 原样是请求体里的那个字段(可能不是文字),null 或空白 = 清除。返回新状态 */
   readonly save: (dataRoot: string, input: unknown, env: NodeJS.ProcessEnv) => unknown;
+  /** 连接测试:用当前生效的凭据做一次真实最小请求;不改配置,不返回凭据原文。不提供 = 不支持测试 */
+  readonly probe?: (dataRoot: string, env: NodeJS.ProcessEnv) => unknown | Promise<unknown>;
 }
 
 export interface PageBlockDef {
@@ -1315,8 +1318,8 @@ function register(plugin: Plugin): void {
   if (rawCreds !== undefined && !Array.isArray(rawCreds)) throw new Error("Plugin.savedCredentials 必须是数组或不提供");
   const savedCredentials = rawCreds === undefined ? undefined : Object.freeze(rawCreds.map((c, i) => {
     if (!isPlainObject(c)) throw new Error(`Plugin.savedCredentials[${i}] 必须是普通对象`);
-    assertNoExtraKeys(`savedCredentials[${i}]`, c, ["id", "envVar", "bodyField", "remoteLockedMessage", "status", "value", "save"]);
-    const { id, envVar, bodyField, remoteLockedMessage, status, value, save } = c;
+    assertNoExtraKeys(`savedCredentials[${i}]`, c, ["id", "envVar", "bodyField", "remoteLockedMessage", "status", "value", "save", "probe"]);
+    const { id, envVar, bodyField, remoteLockedMessage, status, value, save, probe } = c;
     if (typeof id !== "string" || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id)) throw new Error(`Plugin.savedCredentials[${i}].id 只许小写字母、数字、连字符`);
     if (typeof envVar !== "string" || !/^[A-Z][A-Z0-9_]*$/.test(envVar)) throw new Error(`Plugin.savedCredentials[${i}].envVar 必须是大写环境变量名`);
     if (typeof bodyField !== "string" || !bodyField.trim()) throw new Error(`Plugin.savedCredentials[${i}].bodyField 必须是非空字符串`);
@@ -1324,7 +1327,8 @@ function register(plugin: Plugin): void {
     for (const [k, f] of [["status", status], ["value", value], ["save", save]] as const) {
       if (typeof f !== "function") throw new Error(`Plugin.savedCredentials[${i}].${k} 必须是函数`);
     }
-    return Object.freeze({ id, envVar, bodyField, remoteLockedMessage, status, value, save } as SavedCredential);
+    if (probe !== undefined && typeof probe !== "function") throw new Error(`Plugin.savedCredentials[${i}].probe 必须是函数或不提供`);
+    return Object.freeze({ id, envVar, bodyField, remoteLockedMessage, status, value, save, ...(probe === undefined ? {} : { probe }) } as SavedCredential);
   }));
   if (savedCredentials) {
     for (const k of ["id", "envVar"] as const) {

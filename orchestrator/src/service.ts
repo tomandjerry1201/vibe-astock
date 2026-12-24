@@ -39,6 +39,7 @@ import { GuidedToolError, guidedToolTurn as guidedToolTurnCore, type GuidedToolR
 import { LocalAgentError, localSubscriptionEnv, probeClaude, probeCodeBuddy, probeCodex, saveCodeBuddyLocation, type LocalAgentStatus } from "./local_agent_runtime.ts";
 import { redact } from "./service_redact.ts";
 import { CredentialError, authEnvValue, savedCredential } from "./saved_credentials.ts";
+import { EXA_KEY_VAR } from "./search_key.ts";
 import { runMetrics, type RunMetrics } from "./run_compare.ts";
 import { AuditError, appendAudit, checkHead, formatHead, ledgerSeal, registerAudit, verifyAudit, type AuditInput, type AuditReport, type AuditSnapshot, type HeadCheck } from "./audit_chain.ts";
 import { PRODUCT_NAME } from "./brand.ts";
@@ -1260,6 +1261,18 @@ export function setCredential(ctx: Pick<ServiceContext, "dataRoot">, id: string,
   }
 }
 
+/** 设置页选填凭据的连接测试:用当前生效的凭据做一次真实最小请求,不改配置也不回传原文 */
+export async function testCredential(ctx: Pick<ServiceContext, "dataRoot">, id: string, env: NodeJS.ProcessEnv = process.env): Promise<unknown> {
+  const c = credentialOrThrow(id);
+  if (!c.probe) throw new ServiceError("test_not_supported", `这项设置不支持连接测试:${id}`);
+  try {
+    return await c.probe(ctx.dataRoot, env);
+  } catch (error) {
+    if (error instanceof CredentialError) throw new ServiceError(error.code, error.message);
+    throw error;
+  }
+}
+
 /**
  * 开一场多空辩论:**现在**把资料包拉一次,之后所有角色共用这一份。
  *
@@ -1725,9 +1738,13 @@ export function assistantTools(ctx: ServiceContext, llm?: LlmOverride, proposals
 }
 
 async function retrievePublicWeb(ctx: ServiceContext, input: unknown, signal: AbortSignal): Promise<unknown> {
+  // 联网搜索可填自己的 Exa API Key(设置页保存或环境变量);只交给检索子进程,不放进全局取数白名单
+  const exaKey = authEnvValue(EXA_KEY_VAR, ctx.dataRoot);
+  const extra: Record<string, string> = {};
+  if (exaKey) extra[EXA_KEY_VAR] = exaKey;
   const result = await runFetchProcess(ctx.python, ["-m", "core.retrieval_cli"], {
     cwd: path.join(ctx.repoRoot, ".agents", "skills", "data-access", "scripts"),
-    env: fetchEnv(), timeout: 90_000, input: JSON.stringify(input), signal,
+    env: fetchEnv(extra), timeout: 90_000, input: JSON.stringify(input), signal,
   });
   if (result.status !== 0) throw new ServiceError("web_retrieval_failed", "搜索或网页读取失败，请核对网址或稍后重试");
   let value: Record<string, unknown>;
