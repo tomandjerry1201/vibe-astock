@@ -1,6 +1,6 @@
 /**
  * 定时提醒与收件箱的界面数据(后端见 orchestrator/src/notify.ts + finance/schedule.ts)。
- * 群机器人地址后端只回显打码后的样子;这里也不缓存用户填的原始地址。
+ * 推送地址 / Bark 设备 Key 后端只回显打码后的样子;这里也不缓存用户填的原始地址。
  */
 export interface NotifyJob {
   id: string;
@@ -16,7 +16,7 @@ export interface NotifyJob {
   running: boolean;
 }
 
-export type WebhookKind = "feishu" | "wecom" | "dingtalk";
+export type WebhookKind = "feishu" | "wecom" | "dingtalk" | "bark";
 
 export interface NotifyWebhook { id: string; kind: WebhookKind; kind_label: string; label: string; enabled: boolean; url: string; signed: boolean }
 
@@ -57,6 +57,8 @@ export function jobStatusLabel(job: Pick<NotifyJob, "status" | "running">): { te
 }
 
 export const WEBHOOK_KINDS: { kind: WebhookKind; label: string; signLabel: string | null; hint: string }[] = [
+  { kind: "bark", label: "Bark", signLabel: null,
+    hint: "在 Bark App 首页复制设备 Key（形如 https://api.day.app/<key> 里的那串字符，或直接粘贴完整地址）。只接受 Bark 官方服务器 api.day.app；设备 Key 本身就是凭据，别发给别人。" },
   { kind: "feishu", label: "飞书", signLabel: "签名校验密钥",
     hint: "群设置 → 群机器人 → 添加机器人 → 自定义机器人,复制 Webhook 地址。建议在「安全设置」里开「签名校验」,把密钥一起填上。" },
   { kind: "wecom", label: "企业微信", signLabel: null,
@@ -64,6 +66,20 @@ export const WEBHOOK_KINDS: { kind: WebhookKind; label: string; signLabel: strin
   { kind: "dingtalk", label: "钉钉", signLabel: "加签密钥(SEC 开头)",
     hint: "群设置 → 机器人 → 添加机器人 → 自定义,复制 Webhook 地址。建议安全设置选「加签」,把 SEC 开头的密钥一起填上。" },
 ];
+
+/** Bark 输入归一化:接受设备 Key 本身或 https://api.day.app/<key>... 形式的地址,统一成官方推送地址 */
+export function barkPushUrl(raw: string): string | null {
+  const v = raw.trim();
+  if (!v) return null;
+  if (/^[A-Za-z0-9_-]{8,128}$/.test(v)) return `https://api.day.app/${v}`;
+  if (!/^https:\/\//i.test(v)) return null;
+  try {
+    const u = new URL(v);
+    if (u.protocol !== "https:" || u.hostname !== "api.day.app" || u.port || u.username || u.password || u.search || u.hash) return null;
+    const key = u.pathname.split("/").filter(Boolean)[0] ?? "";
+    return /^[A-Za-z0-9_-]{8,128}$/.test(key) ? `https://api.day.app/${key}` : null;
+  } catch { return null; }
+}
 
 /** 本地时间显示(收件箱时间是 UTC ISO) */
 export function formatInboxTime(iso: string, now = new Date()): string {

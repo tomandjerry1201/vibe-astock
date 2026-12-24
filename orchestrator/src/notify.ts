@@ -1,8 +1,8 @@
 /**
- * **定时任务与提醒**(通用机制):到点跑垂类声明的任务 → 结果进本机收件箱 → 按用户设置推送到系统通知或群机器人。
+ * **定时任务与提醒**(通用机制):到点跑垂类声明的任务 → 结果进本机收件箱 → 按用户设置推送到系统通知、Bark 或群机器人。
  *
  * Core 只管:什么时候跑(时区 + 时刻 + 当天补跑)、能不能跑(垂类给的「今天开不开门」判定)、
- * 跑出来的消息往哪送(收件箱 / 系统通知 / 飞书 · 企业微信 · 钉钉群机器人)、
+ * 跑出来的消息往哪送(收件箱 / 系统通知 / Bark / 飞书 · 企业微信 · 钉钉群机器人)、
  * 怎么不吵人(静默时段、同一条 24 小时内不重复推、同一任务冷却)。
  * **任务做什么、门怎么判**全在垂类(`registerSchedule`),Core 不认识它们。
  *
@@ -10,7 +10,7 @@
  *    这句话界面上要原样说给用户 —— 不能让人以为装了就会准点推。
  * 🔴 门判定**取不到**(网络断、上游挂)时**不跑**,并在收件箱说明一次;不当成「开门」去跑。
  *    宁可少推一天,也不在本该休息的日子推一份看着正常的东西。
- * 🔴 群机器人地址本身就是凭据(拿到地址就能往群里发消息):只存本机 `notify/settings.json`(仅当前用户可读),
+ * 🔴 群机器人地址 / Bark 设备 Key 本身就是凭据(拿到就能发消息):只存本机 `notify/settings.json`(仅当前用户可读),
  *    接口只回显打码后的地址;错误信息里一律去掉地址、key 和签名密钥。
  *
  * 数据落在 `<dataRoot>/notify/`:settings.json(设置,0600)/ state.json(各任务上次运行)/ inbox.json(收件箱,最多 300 条)。
@@ -120,7 +120,7 @@ export function validateSchedule(def: ScheduleDef): void {
 
 // ---------------------------------------------------------------- 存储
 
-export type WebhookKind = "feishu" | "wecom" | "dingtalk";
+export type WebhookKind = "feishu" | "wecom" | "dingtalk" | "bark";
 
 interface Webhook { id: string; kind: WebhookKind; url: string; secret?: string; label: string; enabled: boolean }
 
@@ -324,9 +324,11 @@ const WEBHOOK_RULES: Record<WebhookKind, { label: string; hosts: string[]; path:
   feishu: { label: "飞书", hosts: ["open.feishu.cn", "open.larksuite.com"], path: /^\/open-apis\/bot\/v2\/hook\/[A-Za-z0-9-]{8,80}$/ },
   wecom: { label: "企业微信", hosts: ["qyapi.weixin.qq.com"], path: /^\/cgi-bin\/webhook\/send$/, query: "key" },
   dingtalk: { label: "钉钉", hosts: ["oapi.dingtalk.com"], path: /^\/robot\/send$/, query: "access_token" },
+  // Bark:存储地址为 https://api.day.app/<device_key>,推送实际 POST 到 /push(见 webhookRequest)
+  bark: { label: "Bark", hosts: ["api.day.app"], path: /^\/[A-Za-z0-9_-]{8,128}$/ },
 };
 
-const isKind = (v: unknown): v is WebhookKind => v === "feishu" || v === "wecom" || v === "dingtalk";
+const isKind = (v: unknown): v is WebhookKind => v === "feishu" || v === "wecom" || v === "dingtalk" || v === "bark";
 
 /**
  * 只接受三家官方机器人地址(https + 固定域名 + 固定路径)。
@@ -338,7 +340,7 @@ export function checkWebhookUrl(kind: WebhookKind, raw: string): string | null {
   const rule = WEBHOOK_RULES[kind];
   if (u.protocol !== "https:" || u.username || u.password || u.port || !rule.hosts.includes(u.hostname) || !rule.path.test(u.pathname)) return null;
   if (rule.query && !/^[A-Za-z0-9_-]{8,128}$/.test(u.searchParams.get(rule.query) ?? "")) return null;
-  if (kind === "feishu" && u.search) return null;
+  if ((kind === "feishu" || kind === "bark") && u.search) return null;
   return u.toString();
 }
 
@@ -391,10 +393,19 @@ function clipBytes(text: string, max = TEXT_MAX_BYTES): string {
   return out + tail;
 }
 
-export function messageText(m: Pick<NotifyMessage, "title" | "lines" | "link">, base = uiBase()): string {
+type PushMessage = Pick<NotifyMessage, "title" | "lines" | "link">;
+
+function linkSuffix(m: PushMessage, base: string): string {
   const local = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(base);
-  const link = m.link ? `\n${local ? "在本机打开" : "打开"}:${base}${m.link}` : "";
-  return clipBytes(`【${m.title}】\n${m.lines.join("\n")}${link}`);
+  return m.link ? `\n${local ? "在本机打开" : "打开"}:${base}${m.link}` : "";
+}
+
+export function messageText(m: PushMessage, base = uiBase()): string {
+  return clipBytes(`【${m.title}】\n${m.lines.join("\n")}${linkSuffix(m, base)}`);
+}
+
+function messageBody(m: PushMessage, base = uiBase()): string {
+  return clipBytes(`${m.lines.join("\n")}${linkSuffix(m, base)}`);
 }
 
 /**
@@ -418,7 +429,19 @@ class PushError extends Error {
   constructor(message: string, retry: boolean) { super(message); this.retry = retry; }
 }
 
-export function webhookRequest(hook: Webhook, text: string, now: Date): { url: string; body: Record<string, unknown> } {
+export function webhookRequest(hook: Webhook, message: PushMessage, now: Date, base = uiBase()): { url: string; body: Record<string, unknown> } {
+  if (hook.kind === "bark") {
+    const u = new URL(hook.url);
+    const key = u.pathname.replace(/^\/+/, "");
+    return {
+      url: `${u.origin}/push`,
+      body: {
+        device_key: key, title: message.title, body: messageBody(message, base),
+        ...(message.link ? { url: `${base}${message.link}` } : {}),
+      },
+    };
+  }
+  const text = messageText(message, base);
   if (hook.kind === "feishu") {
     const ts = Math.floor(now.getTime() / 1000);
     return { url: hook.url, body: { ...(hook.secret ? { timestamp: String(ts), sign: feishuSign(hook.secret, ts) } : {}), msg_type: "text", content: { text } } };
@@ -430,14 +453,14 @@ export function webhookRequest(hook: Webhook, text: string, now: Date): { url: s
   return { url: hook.url, body: { msgtype: "text", text: { content: text } } };
 }
 
-async function postWebhook(hook: Webhook, text: string, deps: Deps): Promise<void> {
+async function postWebhook(hook: Webhook, message: PushMessage, deps: Deps): Promise<void> {
   const doFetch = deps.fetch ?? fetch;
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   let last: PushError | null = null;
   for (let attempt = 0; attempt < 3; attempt++) {
     if (attempt) await sleep(attempt === 1 ? 1000 : 3000);
     // 每次重试重新签名:签名带时间戳,平台只认一小时内的
-    const { url, body } = webhookRequest(hook, text, new Date());
+    const { url, body } = webhookRequest(hook, message, new Date());
     try {
       const res = await doFetch(url, {
         method: "POST", headers: { "Content-Type": "application/json; charset=utf-8" }, body: JSON.stringify(body),
@@ -448,6 +471,11 @@ async function postWebhook(hook: Webhook, text: string, deps: Deps): Promise<voi
       if (!res.ok) throw new PushError(`平台拒绝(HTTP ${res.status})`, false);
       let j: Record<string, unknown> = {};
       try { j = JSON.parse(raw) as Record<string, unknown>; } catch { throw new PushError("平台返回的不是 JSON", false); }
+      if (hook.kind === "bark") {
+        if (Number(j.code) === 200) return;
+        const msg = String(j.message ?? j.msg ?? "");
+        throw new PushError(`平台返回错误 ${String(j.code)}${msg ? `:${msg}` : ""}`, false);
+      }
       const code = hook.kind === "feishu" ? (j.code ?? j.StatusCode) : j.errcode;
       if (code === 0) return;
       const msg = String(j.msg ?? j.errmsg ?? j.StatusMessage ?? "");
@@ -492,7 +520,7 @@ async function pushAll(settings: Settings, m: NotifyMessage, deps: Deps): Promis
   }
   for (const h of settings.webhooks.filter((x) => x.enabled)) {
     const name = h.label || WEBHOOK_RULES[h.kind].label;
-    try { await postWebhook(h, messageText(m), deps); out.push({ channel: name, ok: true }); } catch (e) {
+    try { await postWebhook(h, m, deps); out.push({ channel: name, ok: true }); } catch (e) {
       out.push({ channel: name, ok: false, error: scrubSecrets(e instanceof Error ? e.message : String(e), h) });
     }
   }
@@ -805,7 +833,7 @@ export function notifyOverview(ctx: ServiceContext, opts: { def?: ScheduleDef | 
       system_supported: systemSupported(opts.platform),
       quiet: settings.quiet,
       cooldown_min: settings.cooldown_min,
-      webhooks: settings.webhooks.map((h) => ({ id: h.id, kind: h.kind, kind_label: WEBHOOK_RULES[h.kind].label, label: h.label, enabled: h.enabled, url: maskWebhookUrl(h.url), signed: h.kind !== "wecom" && !!h.secret })),
+      webhooks: settings.webhooks.map((h) => ({ id: h.id, kind: h.kind, kind_label: WEBHOOK_RULES[h.kind].label, label: h.label, enabled: h.enabled, url: maskWebhookUrl(h.url), signed: h.kind !== "wecom" && h.kind !== "bark" && !!h.secret })),
     },
     inbox: { items: inbox.slice(0, 100), unread: inbox.filter((x) => !x.read).length, total: inbox.length },
   };
@@ -856,18 +884,24 @@ export async function notifyAction(ctx: ServiceContext, action: string, body: un
     }
     case "webhooks/add": {
       onlyKeys(b, ["kind", "url", "secret", "label"]);
-      if (!isKind(b.kind)) bad("kind 只能是 feishu / wecom / dingtalk");
+      if (!isKind(b.kind)) bad("kind 只能是 feishu / wecom / dingtalk / bark");
       const kind = b.kind as WebhookKind;
       const url = typeof b.url === "string" ? checkWebhookUrl(kind, b.url) : null;
-      if (!url) bad(`这不是${WEBHOOK_RULES[kind].label}群机器人的地址(只接受 ${WEBHOOK_RULES[kind].hosts.join(" / ")} 的官方机器人地址)`);
-      // 企业微信群机器人没有签名密钥这一项:填了也用不上,别存下来让页面显示成「已签名」
-      if (kind === "wecom" && b.secret !== undefined && b.secret !== "") bad("企业微信群机器人没有签名密钥,不用填");
+      if (!url) {
+        bad(kind === "bark"
+          ? "这不是 Bark 官方推送地址(只接受 https://api.day.app/<设备 Key>)"
+          : `这不是${WEBHOOK_RULES[kind].label}群机器人的地址(只接受 ${WEBHOOK_RULES[kind].hosts.join(" / ")} 的官方机器人地址)`);
+      }
+      // 企业微信 / Bark 没有签名密钥这一项:填了也用不上,别存下来让页面显示成「已签名」
+      if ((kind === "wecom" || kind === "bark") && b.secret !== undefined && b.secret !== "") {
+        bad(kind === "wecom" ? "企业微信群机器人没有签名密钥,不用填" : "Bark 没有签名密钥,不用填");
+      }
       const secret = b.secret === undefined || b.secret === "" ? undefined : typeof b.secret === "string" && /^[\x21-\x7e]{8,128}$/.test(b.secret.trim()) ? b.secret.trim() : bad("签名密钥格式不对");
       const label = b.label === undefined ? "" : typeof b.label === "string" ? b.label.trim().slice(0, 40) : bad("label 必须是文字");
       await serial(async () => {
         const s = loadSettings(ctx.dataRoot);
-        if (s.webhooks.length >= 10) bad("最多 10 个群机器人");
-        if (s.webhooks.some((h) => h.url === url)) bad("这个机器人已经加过了");
+        if (s.webhooks.length >= 10) bad("最多 10 个推送渠道");
+        if (s.webhooks.some((h) => h.url === url)) bad("这个推送渠道已经加过了");
         s.webhooks.push({ id: newId(), kind, url: url!, ...(secret ? { secret } : {}), label, enabled: true });
         await saveSettings(ctx.dataRoot, s);
       });

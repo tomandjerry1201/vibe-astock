@@ -4,7 +4,7 @@ import { Bell, BellOff, CheckCheck, Clock, Inbox as InboxIcon, Play, Plus, Send,
 import { PageHeader } from "@/components/ui/PageHeader";
 import { GlassCard } from "@/components/ui/GlassCard";
 import { backend, ApiError } from "@/lib/backend";
-import { NOTIFY_CHANGED, WEBHOOK_KINDS, formatInboxTime, jobStatusLabel, type NotifyJob, type NotifyOverview, type WebhookKind } from "@/lib/notify";
+import { NOTIFY_CHANGED, WEBHOOK_KINDS, barkPushUrl, formatInboxTime, jobStatusLabel, type NotifyJob, type NotifyOverview, type WebhookKind } from "@/lib/notify";
 import { useAiPage } from "../../../core/ai/pageContext";
 import { cn } from "@/lib/utils";
 
@@ -58,30 +58,36 @@ function JobRow({ job, busy, onToggle, onTime, onRun }: { job: NotifyJob; busy: 
 }
 
 function AddWebhook({ onAdd }: { onAdd: (b: { kind: WebhookKind; url: string; secret: string; label: string }) => Promise<boolean> }) {
-  const [kind, setKind] = useState<WebhookKind>("feishu");
+  const [kind, setKind] = useState<WebhookKind>("bark");
   const [url, setUrl] = useState("");
   const [secret, setSecret] = useState("");
   const [label, setLabel] = useState("");
+  const [formErr, setFormErr] = useState("");
   const [saving, setSaving] = useState(false);
   const meta = WEBHOOK_KINDS.find((k) => k.kind === kind)!;
+  const isBark = kind === "bark";
   return <form className="mt-3 space-y-2 rounded-xl border border-dashed border-border/70 p-3" onSubmit={async (e) => {
     e.preventDefault();
+    const submitUrl = isBark ? barkPushUrl(url) : url.trim();
+    if (!submitUrl) { setFormErr("这不是 Bark 设备 Key（应为 App 首页复制的那串字符，或 https://api.day.app/<key> 地址）。"); return; }
+    setFormErr("");
     setSaving(true);
     // 地址只在这次请求里带上;加成功就清空输入框,页面上不留原文
-    if (await onAdd({ kind, url, secret, label })) { setUrl(""); setSecret(""); setLabel(""); }
+    if (await onAdd({ kind, url: submitUrl, secret, label })) { setUrl(""); setSecret(""); setLabel(""); }
     setSaving(false);
   }}>
     <div className="flex flex-wrap gap-2">
-      <select aria-label="机器人类型" value={kind} onChange={(e) => { setKind(e.target.value as WebhookKind); setSecret(""); }} className={cn(INPUT, "py-1.5")}>
+      <select aria-label="推送渠道类型" value={kind} onChange={(e) => { setKind(e.target.value as WebhookKind); setSecret(""); setFormErr(""); }} className={cn(INPUT, "py-1.5")}>
         {WEBHOOK_KINDS.map((k) => <option key={k.kind} value={k.kind}>{k.label}</option>)}
       </select>
-      <input aria-label="备注名" value={label} onChange={(e) => setLabel(e.target.value)} placeholder="备注名(可不填,如:投研群)" maxLength={40} className={cn(INPUT, "min-w-40 flex-1 py-1.5")} />
+      <input aria-label="备注名" value={label} onChange={(e) => setLabel(e.target.value)} placeholder={isBark ? "备注名(可不填,如:我的 iPhone)" : "备注名(可不填,如:投研群)"} maxLength={40} className={cn(INPUT, "min-w-40 flex-1 py-1.5")} />
     </div>
-    <input aria-label="Webhook 地址" type="password" autoComplete="off" spellCheck={false} value={url} onChange={(e) => setUrl(e.target.value)}
-      placeholder={`${meta.label}机器人的 Webhook 地址`} className={cn(INPUT, "w-full py-1.5 font-mono")} />
+    <input aria-label={isBark ? "Bark 设备 Key" : "Webhook 地址"} type="password" autoComplete="off" spellCheck={false} value={url} onChange={(e) => setUrl(e.target.value)}
+      placeholder={isBark ? "Bark 设备 Key（或 https://api.day.app/<key> 地址）" : `${meta.label}机器人的 Webhook 地址`} className={cn(INPUT, "w-full py-1.5 font-mono")} />
     {meta.signLabel && <input aria-label={meta.signLabel} type="password" autoComplete="off" spellCheck={false} value={secret} onChange={(e) => setSecret(e.target.value)}
       placeholder={`${meta.signLabel}(可不填)`} className={cn(INPUT, "w-full py-1.5 font-mono")} />}
-    <p className="text-[11px] leading-5 text-muted-foreground">{meta.hint} 只用「自定义关键词」校验时,消息可能被平台拒收。</p>
+    <p className="text-[11px] leading-5 text-muted-foreground">{meta.hint}{!isBark && " 只用「自定义关键词」校验时,消息可能被平台拒收。"}</p>
+    {formErr && <p role="alert" className="text-[11px] text-destructive">{formErr}</p>}
     <button type="submit" disabled={saving || !url.trim()} className={BTN}><Plus className="h-3.5 w-3.5" />{saving ? "添加中…" : "添加"}</button>
   </form>;
 }
@@ -138,7 +144,7 @@ export function Inbox() {
   const sched = data?.scheduler;
   return <div>
     <PageHeader title="提醒"
-      subtitle="交易日开盘前自动整理「盘前提醒」、收盘后整理「收盘摘要」和「自选变化」放进这里,也可以推到系统通知或飞书 / 企业微信 / 钉钉群。只列事实,不给买卖建议。"
+      subtitle="交易日开盘前自动整理「盘前提醒」、收盘后整理「收盘摘要」和「自选变化」放进这里,也可以推到系统通知、Bark 或飞书 / 企业微信 / 钉钉群。只列事实,不给买卖建议。"
       actions={inbox && inbox.total > 0 && <>
         <button type="button" onClick={() => void act("read", "inbox/read", { all: true })} disabled={!inbox.unread || busy !== null} className={BTN}><CheckCheck className="h-3.5 w-3.5" />全部标为已读</button>
         <button type="button" onClick={() => { if (confirm("清空收件箱?")) void act("clear", "inbox/clear", {}); }} disabled={busy !== null} className={cn(BTN, "hover:text-destructive")}><Trash2 className="h-3.5 w-3.5" />清空</button>
@@ -194,7 +200,7 @@ export function Inbox() {
               <span className="text-sm">系统通知</span>
               <button type="button" onClick={() => void test("system")} disabled={!s!.system_supported || busy !== null} className={cn(BTN, "ml-auto")}><Send className="h-3.5 w-3.5" />发送测试</button>
               <p className="w-full text-[11px] leading-5 text-muted-foreground">
-                {s!.system_supported ? "macOS 第一次使用时,如果没弹出来,到「系统设置 → 通知」里允许「脚本编辑器」。" : "系统通知目前只支持 macOS 和 Linux;Windows 请用群机器人推送。"}
+                {s!.system_supported ? "macOS 第一次使用时,如果没弹出来,到「系统设置 → 通知」里允许「脚本编辑器」。" : "系统通知目前只支持 macOS 和 Linux;Windows 请用 Bark 或群机器人推送。"}
                 {testResult.system && <span className="ml-1 text-foreground">{testResult.system}</span>}
               </p>
             </div>

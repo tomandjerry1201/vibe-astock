@@ -14,6 +14,8 @@ import { UI_PORT } from "../src/brand.ts";
 const FEISHU = "https://open.feishu.cn/open-apis/bot/v2/hook/0123abcd-4567-89ef-0123-456789abcdef";
 const WECOM = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=693a91f6-7xxx-4bc4-97a0-0ec2sifa5aaa";
 const DING = "https://oapi.dingtalk.com/robot/send?access_token=abcdef0123456789abcdef";
+const BARK_KEY = "bark-fixture-key-0001";
+const BARK = `https://api.day.app/${BARK_KEY}`;
 
 function tmpCtx(): ServiceContext {
   return { repoRoot: process.cwd(), dataRoot: fs.mkdtempSync(path.join(os.tmpdir(), "vra-notify-")), python: "python3", node: process.execPath };
@@ -64,10 +66,11 @@ test("签名与官方文档的参考实现一致(Python hmac 独立算出的值)
   assert.equal(dingtalkSign("SECtestsecret123", 1599360473000), "qGd%2Fu1gXDnWhzwD5Xgq0Qom2s8yAA3zjASeEGxMF3nk%3D");
 });
 
-test("机器人地址只认三家官方域名和路径", () => {
+test("推送地址只认官方域名和路径(含 Bark)", () => {
   assert.equal(checkWebhookUrl("feishu", FEISHU), FEISHU);
   assert.equal(checkWebhookUrl("wecom", WECOM), WECOM);
   assert.equal(checkWebhookUrl("dingtalk", DING), DING);
+  assert.equal(checkWebhookUrl("bark", BARK), BARK);
   for (const [kind, url] of [
     ["feishu", FEISHU.replace("https:", "http:")],
     ["feishu", FEISHU.replace("open.feishu.cn", "open.feishu.cn.evil.example")],
@@ -79,6 +82,13 @@ test("机器人地址只认三家官方域名和路径", () => {
     ["wecom", FEISHU],
     ["dingtalk", "https://oapi.dingtalk.com/robot/send?access_token="],
     ["dingtalk", "https://127.0.0.1/robot/send?access_token=abcdef0123456789"],
+    ["bark", BARK.replace("https:", "http:")],
+    ["bark", "https://api.day.app.evil.example/bark-fixture-key-0001"],
+    ["bark", "https://api.day.app/"],
+    ["bark", "https://api.day.app/bark-fixture-key-0001/extra"],
+    ["bark", `${BARK}?url=https://evil.example`],
+    ["bark", "https://api.day.app/bark-fixture-key-0001:8443"],
+    ["bark", FEISHU],
   ] as const) assert.equal(checkWebhookUrl(kind, url), null, url);
 });
 
@@ -87,6 +97,9 @@ test("打码与去密:错误文字里不留地址、key、签名密钥", () => {
   const hook = { url: WECOM, secret: "SECsupersecret999" };
   const out = scrubSecrets(`fetch failed ${WECOM} key=693a91f6-7xxx-4bc4-97a0-0ec2sifa5aaa sign with SECsupersecret999`, hook);
   assert.doesNotMatch(out, /693a91f6|SECsupersecret|qyapi/);
+  assert.equal(maskWebhookUrl(BARK), "api.day.app/…0001");
+  const barkOut = scrubSecrets(`fetch failed ${BARK} key=${BARK_KEY}`, { url: BARK });
+  assert.doesNotMatch(barkOut, /bark-fixture|api\.day\.app/);
 });
 
 test("推送正文:标题 + 事实行 + 本机链接,超长按字节截断", () => {
@@ -254,6 +267,37 @@ test("发送测试:飞书带秒级时间戳与签名;钉钉签名拼在地址上
     const before = calls.length;
     await notifyAction(ctx, "test", { channel: hooks[0]!.id }, { def: h.def, deps: { fetch: fakeFetch(calls, () => ({ status: 502, body: {} })), sleep: async () => undefined } });
     assert.equal(calls.length - before, 3);
+  } finally { clean(ctx); }
+});
+
+test("Bark 推送:POST /push 带 device_key/title/body/url;设备 Key 不回显、不进错误信息", async () => {
+  const ctx = tmpCtx();
+  try {
+    const h = harness();
+    await assert.rejects(notifyAction(ctx, "webhooks/add", { kind: "bark", url: BARK, secret: "unused-secret" }, { def: h.def }), /没有签名密钥/);
+    const ov = await notifyAction(ctx, "webhooks/add", { kind: "bark", url: BARK, label: "我的 iPhone" }, { def: h.def }) as ReturnType<typeof notifyOverview>;
+    assert.doesNotMatch(JSON.stringify(ov), /bark-fixture-key-0001/);
+    const hook = ov.settings.webhooks[0]!;
+    assert.deepEqual([hook.kind, hook.kind_label, hook.label, hook.enabled, hook.url, hook.signed],
+      ["bark", "Bark", "我的 iPhone", true, "api.day.app/…0001", false]);
+    const calls: { url: string; body: Record<string, unknown> }[] = [];
+    const ok = await notifyAction(ctx, "test", { channel: hook.id }, {
+      def: h.def,
+      deps: { fetch: fakeFetch(calls, () => ({ status: 200, body: { code: 200, message: "success" } })), sleep: async () => undefined },
+    });
+    assert.deepEqual(ok, { channel: "我的 iPhone", ok: true });
+    assert.equal(calls[0]!.url, "https://api.day.app/push");
+    assert.equal(calls[0]!.body.device_key, BARK_KEY);
+    assert.equal(calls[0]!.body.title, "测试消息");
+    assert.match(String(calls[0]!.body.body), /这是一条测试消息/);
+    assert.match(String(calls[0]!.body.url), /\/inbox$/);
+    const bad = await notifyAction(ctx, "test", { channel: hook.id }, {
+      def: h.def,
+      deps: { fetch: fakeFetch(calls, () => ({ status: 200, body: { code: 400, message: `device key ${BARK_KEY} not found` } })), sleep: async () => undefined },
+    }) as { ok: boolean; error: string };
+    assert.equal(bad.ok, false);
+    assert.match(bad.error, /400/);
+    assert.doesNotMatch(bad.error, /bark-fixture-key-0001|api\.day\.app/);
   } finally { clean(ctx); }
 });
 
