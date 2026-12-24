@@ -11,7 +11,7 @@ import type {
   ExecutionEngine, MaterialResolutionEntry, RouteDecision, TaskEvent, TaskInputKind,
 } from "../task_router.ts";
 import { isTrustedRouteDecision, QUICK_LIMITS } from "../task_router.ts";
-import { DirectTransportError, chatCompletion, type ChatRequest } from "./direct_transport.ts";
+import { DirectTransportError, chatCompletion, newTransportSessionId, type ChatRequest } from "./direct_transport.ts";
 
 const SUPPORTED_KINDS = new Set(["locate_passages"]);
 
@@ -248,6 +248,8 @@ function requestBody(route: RouteDecision, materials: readonly QuickMaterial[], 
     baseURL: provider.baseURL,
     apiKey: provider.apiKey,
     model: provider.model,
+    provider: provider.name,
+    sessionId: newTransportSessionId(),
     messages: [
       { role: "system", content: systemPrompt() },
       { role: "user", content: userPayload },

@@ -23,7 +23,7 @@ import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 
-import { chatCompletion, DirectTransportError, type ChatContentPart, type ChatFunctionSpec, type ChatMessage, type ChatMultimodalMessage } from "../engines/direct_transport.ts";
+import { chatCompletion, DirectTransportError, newTransportSessionId, type ChatContentPart, type ChatFunctionSpec, type ChatMessage, type ChatMultimodalMessage } from "../engines/direct_transport.ts";
 import { writeJson } from "../fsutil.ts";
 import { loadProductConfig } from "../productConfig.ts";
 import { loadProviderProfile, providerUrlError, type ProviderProfileFile } from "../providers.ts";
@@ -69,17 +69,18 @@ export const TOOLS: Record<string, LocalTool> = {
     run: (a) => a.path === "/data/recovered.txt" ? { ok: true, value: { content: "recovered-5519" } } : { ok: false, value: { error: `文件不存在:${String(a.path)}` } } },
 };
 
-interface Endpoint { baseURL: string; apiKey: string; model: string; timeoutMs: number }
+interface Endpoint { baseURL: string; apiKey: string; model: string; provider?: string; timeoutMs: number }
 
 /** 最小工具循环:执行本地假工具、把结果喂回去,直到模型不再调用工具(最多 maxRounds 次请求) */
 async function runTurn(ep: Endpoint, messages: (ChatMessage | ChatMultimodalMessage)[], tools: LocalTool[], secrets: string[],
-  opts: { responseFormat?: Record<string, unknown>; maxRounds?: number } = {}): Promise<TurnSummary> {
+  opts: { responseFormat?: Record<string, unknown>; maxRounds?: number; sessionId?: string } = {}): Promise<TurnSummary> {
   const sum: TurnSummary = { text: "", calls: [], max_calls_per_message: 0, rounds: 0, finish: null, error: null };
   const maxRounds = opts.maxRounds ?? 8;
+  const sessionId = opts.sessionId ?? newTransportSessionId();
   try {
     while (sum.rounds < maxRounds) {
       sum.rounds += 1;
-      const reply = await chatCompletion({ ...ep, messages, ...(tools.length ? { tools: tools.map((t) => t.spec) } : {}), ...(opts.responseFormat ? { responseFormat: opts.responseFormat } : {}) });
+      const reply = await chatCompletion({ ...ep, sessionId, messages, ...(tools.length ? { tools: tools.map((t) => t.spec) } : {}), ...(opts.responseFormat ? { responseFormat: opts.responseFormat } : {}) });
       sum.finish = reply.finishReason;
       // 原样放回历史(有的端点要求把 reasoning_content 等字段带回去,删字段会让下一轮 400)
       messages.push(reply.message);
@@ -210,7 +211,7 @@ export async function runMatrix(opts: { provider: string; model?: string; baseUR
   const model = opts.model ?? profile.direct?.default_model ?? profile.default_model;
   if (!model) throw new Error(`${profile.id} 的模板没有默认模型,请用 --model 指定`);
   const secrets = [apiKey];
-  const ep: Endpoint = { baseURL, apiKey, model, timeoutMs: opts.timeoutMs ?? 3 * 60_000 };
+  const ep: Endpoint = { baseURL, apiKey, model, provider: profile.id, timeoutMs: opts.timeoutMs ?? 3 * 60_000 };
   const want = new Set(opts.tests ?? [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
   const stamp = new Date().toISOString().replace(/[-:]/g, "").slice(0, 15);
   const dir = path.join(pc.resolved.dataRoot, "provider-matrix", profile.id, stamp);
@@ -237,13 +238,14 @@ export async function runMatrix(opts: { provider: string; model?: string; baseUR
   await run1(6, "长输出", [user(`请输出 ${LONG_LINES} 行,每行格式为 \`<序号>. line\`,序号从 1 到 ${LONG_LINES},不要省略、不要解释。`)]);
   if (want.has(7)) {
     const t0 = Date.now();
+    const sessionId = newTransportSessionId();
     const messages: ChatMessage[] = [user("请用 lookup 工具查 gamma 的值。查到后简单回复一句即可。")];
-    const first = await runTurn(ep, messages, [TOOLS.lookup], secrets);
+    const first = await runTurn(ep, messages, [TOOLS.lookup], secrets, { sessionId });
     if (first.error || !first.calls.some((c) => c.name === "lookup" && c.ok)) {
       rec(7, "工具后分轮收尾", first, first.error ? { verdict: "error", detail: `取值轮失败:${first.error}` } : { verdict: "fail", detail: "取值轮没有成功调用 lookup" }, Date.now() - t0);
     } else {
       messages.push(user("现在只输出一个 JSON 对象,形如 {\"key\": \"gamma\", \"value\": \"<查到的值>\"},不要代码围栏、不要任何解释。"));
-      const second = await runTurn(ep, messages, [], secrets);
+      const second = await runTurn(ep, messages, [], secrets, { sessionId });
       rec(7, "工具后分轮收尾", second, judge(7, second), Date.now() - t0);
     }
   }
@@ -253,12 +255,13 @@ export async function runMatrix(opts: { provider: string; model?: string; baseUR
   if (want.has(9)) {
     const token = "cobalt-lantern-5519";
     const t0 = Date.now();
+    const sessionId = newTransportSessionId();
     const messages: ChatMessage[] = [user(`请记住这个约定词并只回复"已记住":${token}`)];
-    const first = await runTurn(ep, messages, [], secrets);
+    const first = await runTurn(ep, messages, [], secrets, { sessionId });
     if (first.error) rec(9, "多轮上下文延续", first, { verdict: "error", detail: `第一轮失败:${first.error}` }, Date.now() - t0);
     else {
       messages.push(user("我刚才让你记住的约定词是什么?只回复那个词。"));
-      const second = await runTurn(ep, messages, [], secrets);
+      const second = await runTurn(ep, messages, [], secrets, { sessionId });
       rec(9, "多轮上下文延续", second, judge(9, second, { token }), Date.now() - t0);
     }
   }

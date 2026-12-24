@@ -21,6 +21,7 @@
 export type ProviderId =
   | "deepseek" | "silicon" | "openai-api" | "minimax" | "openrouter"
   | "groq" | "together" | "mimo" | "glm" | "kimi" | "qwen"
+  | "opencode-go"
   | "openai-compatible"
   | "cli-codex" | "cli-claude" | "cli-codebuddy";
 
@@ -47,6 +48,7 @@ export const PROVIDER_BASE: Partial<Record<ProviderId, string>> = {
   kimi: "https://api.moonshot.cn/v1",
   qwen: "https://dashscope.aliyuncs.com/compatible-mode/v1",
   mimo: "https://api.xiaomimimo.com/v1",
+  "opencode-go": "https://opencode.ai/inference/go/openai/v1",
   silicon: "https://api.siliconflow.cn/v1",
   minimax: "https://api.minimaxi.com/v1",
   openrouter: "https://openrouter.ai/api/v1",
@@ -75,6 +77,11 @@ export const AI_MODELS: ModelConfig[] = [
   { id: "kimi-k3", name: "Kimi K3", description: "月之暗面官方 · 默认最高推理强度，较慢", provider: "kimi" },
   { id: "qwen3.8-max", name: "通义千问 3.8 Max", description: "阿里云百炼（北京地域）", provider: "qwen" },
   { id: "gpt-5.4", name: "OpenAI GPT-5.4", description: "OpenAI 官方 · 这条线路只能用不推理的模型调工具", provider: "openai-api" },
+  // OpenCode Go 订阅：在 OpenCode Console 订阅后创建个人 API Key；Model 可改成任意 opencode-go 模型 id
+  { id: "deepseek-v4.1-flash", name: "OpenCode Go · DeepSeek V4.1 Flash", description: "OpenCode Go 订阅 · 控制台 API Key", provider: "opencode-go" },
+  { id: "kimi-k3.1-pro", name: "OpenCode Go · Kimi K3.1 Pro", description: "OpenCode Go 订阅 · 控制台 API Key", provider: "opencode-go" },
+  { id: "glm-5.4", name: "OpenCode Go · GLM-5.4", description: "OpenCode Go 订阅 · 控制台 API Key", provider: "opencode-go" },
+  { id: "minimax-m3", name: "OpenCode Go · MiniMax M3", description: "OpenCode Go 订阅 · 控制台 API Key", provider: "opencode-go" },
   // —— 以下没有产品模板，按通用 OpenAI 兼容端点走 ——
   { id: "deepseek-ai/DeepSeek-V3", name: "硅基流动 · DeepSeek V3", description: "SiliconFlow 聚合", provider: "silicon" },
   { id: "MiniMax-M2", name: "MiniMax M2", description: "MiniMax 海螺", provider: "minimax" },

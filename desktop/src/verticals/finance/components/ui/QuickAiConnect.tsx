@@ -76,7 +76,7 @@ export function QuickAiConnect({ onDismiss, storageStatus }: { onDismiss: () => 
         {busy && <p role="status" className="mt-3 text-sm text-primary">正在实测连接，请稍候…</p>}
         {error && <p role="alert" className="mt-3 rounded-lg border border-destructive/25 bg-destructive/5 p-3 text-sm leading-6 text-destructive">{error} 可到其他接入方式查看登录与安装说明。</p>}
         <Link to="/settings" onClick={dismiss} className="mt-5 flex items-center justify-between rounded-xl border border-border px-4 py-3 text-sm hover:bg-muted/50">
-          <span>其他接入方式<span className="mt-1 block text-xs text-muted-foreground">DeepSeek、MiMo 等 API · 登录与安装帮助</span></span><ArrowRight className="h-4 w-4" />
+          <span>其他接入方式<span className="mt-1 block text-xs text-muted-foreground">OpenCode Go、DeepSeek 等 API · 登录与安装帮助</span></span><ArrowRight className="h-4 w-4" />
         </Link>
       </div>
     </dialog>

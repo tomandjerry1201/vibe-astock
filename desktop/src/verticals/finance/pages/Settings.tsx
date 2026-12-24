@@ -47,6 +47,7 @@ function runtimeLabel(provider?: string): string {
   if (provider === "cli-codex") return "Codex Agent";
   if (provider === "cli-claude") return "Claude Code Agent";
   if (provider === "cli-codebuddy") return "WorkBuddy / CodeBuddy Agent";
+  if (provider === "opencode-go") return "OpenCode Go 订阅 API · 产品内置工具循环";
   return "模型 API · 产品内置工具循环";
 }
 
@@ -380,7 +381,7 @@ export function Settings() {
             {mode === "api" && <Check className="ml-auto h-4 w-4 text-primary" />}
           </div>
           <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-            填自己的 key：DeepSeek / MiMo / 智谱 / Kimi / 通义 / OpenAI / 任意兼容端点。
+            填自己的 key：DeepSeek / MiMo / 智谱 / Kimi / 通义 / OpenAI / OpenCode Go 订阅 / 任意兼容端点。
           </p>
         </button>
       </div>
@@ -391,7 +392,8 @@ export function Settings() {
             <p className="text-xs leading-relaxed text-muted-foreground">
               状态来自这台机器的实时检测。Codex、Claude Code 与 WorkBuddy / CodeBuddy 都用你自己已经登录好的 CLI 作答，
               <b className="text-foreground">不会悄悄换成别家</b>；登录凭据留在各自的 CLI 里，本产品不读取也不保存。
-              Qwen Code 当前需 API key / Coding Plan，DeepSeek CLI 也需 API key，放在右侧 API 接入。
+              Qwen Code 当前需 API key / Coding Plan，DeepSeek CLI 也需 API key，放在右侧 API 接入；
+              OpenCode Go 订阅同样走 API 接入（在 OpenCode Console 订阅后创建个人 API Key）。
             </p>
             <p className="rounded-lg border border-border/60 bg-muted/25 px-3 py-2 text-xs leading-relaxed text-muted-foreground">
               推荐用腾讯官方独立命令行 CodeBuddy Code：安装后在终端运行 <span className="font-mono">codebuddy</span> 登录一次（跟 WorkBuddy 桌面版的登录分开）。
@@ -496,6 +498,13 @@ export function Settings() {
                   return "⚠️ 产品没有这一家的模板，按通用 OpenAI 兼容端点走 —— 端点要支持 Chat Completions 和工具调用（function calling）。";
                 })()}
               </p>
+              {providerOfModel(apiId) === "opencode-go" && (
+                <p className="mt-1.5 rounded-lg border border-border/60 bg-muted/25 px-3 py-2 text-[11px] leading-relaxed text-muted-foreground">
+                  OpenCode Go 是 OpenCode Console 里的订阅（Go / Go Plus / Go Teams）。先到 <span className="font-mono">opencode.ai/console</span> 订阅，
+                  再在 Account › Personal API keys 创建个人 API Key（<span className="font-mono">oc_sk_…</span>）填到下面；普通 OpenCode Zen 的 key 不含 Go 额度。
+                  Model 可以改成任意 OpenCode Go 模型 id（例如 <span className="font-mono">kimi-k3</span>）。会话请求头由产品自动补齐。
+                </p>
+              )}
             </div>
 
             <div>

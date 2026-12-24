@@ -22,7 +22,7 @@ import { researchFailure } from "./research_failure.ts";
 import { runAlerts, InsufficientRunsError, type AlertDiff } from "./alerts.ts";
 import { NOFOLLOW_FLAG, nowIso, readJson, readJsonIfExists } from "./fsutil.ts";
 import { ChatError, REPLY_TRUNCATED, applyGate, chatSend as chatSendCore, llmProbe as llmProbeCore, parseHeadlineTranslationReply, prepareHeadlineTranslation, translateHeadlines as translateHeadlinesCore, type ChatTurnResult, type HeadlineTranslationResult, type LlmProbeResult } from "./chat.ts";
-import { DirectTransportError, chatCompletion } from "./engines/direct_transport.ts";
+import { DirectTransportError, chatCompletion, newTransportSessionId } from "./engines/direct_transport.ts";
 import { REQUEST_LLM_META_VAR, RUNTIME_KEY_VAR, assertExecutionMode, defaultLlm, requestLlmMeta, resolveDirectProvider, resolveRuntimeProvider, resolveSelectedRuntime, runtimeSourceFingerprint, RuntimeProviderError, templateMatrix, type LlmOverride, type DefaultSourceOptions } from "./runtime_provider.ts";
 import { DebateError, MAX_DEBATE_MESSAGE, DEBATE_TURN_TIMEOUT_MS, advanceDebate, startDebate, type DebateState } from "./debate.ts";
 import { IngestError, MAX_TOTAL_BYTES, ingestFiles as ingestFilesCore, type IngestFileInput, type IngestResult } from "./ingest.ts";
@@ -1797,7 +1797,9 @@ export async function chatSend(
       let raw: Awaited<ReturnType<typeof chatCompletion>>;
       try {
         raw = await chatCompletion({
-          baseURL: provider.baseURL, apiKey: provider.apiKey, model: provider.model, timeoutMs: 120_000, signal,
+          baseURL: provider.baseURL, apiKey: provider.apiKey, model: provider.model,
+          provider: provider.name, sessionId: newTransportSessionId(),
+          timeoutMs: 120_000, signal,
           messages: [
             { role: "system", content: [
               `你在 ${PRODUCT_NAME} 的模型直连模式中回答一次性问题。`,
@@ -1937,6 +1939,7 @@ export async function translateHeadlines(
       const shaped = withOutputSchema(JSON.stringify({ items: prepared.items }), prepared.schema, provider.structuredOutput);
       const reply = await chatCompletion({
         baseURL: provider.baseURL, apiKey: provider.apiKey, model: provider.model,
+        provider: provider.name, sessionId: newTransportSessionId(),
         timeoutMs: 120_000, signal,
         messages: [
           { role: "system", content: prepared.developerInstructions },

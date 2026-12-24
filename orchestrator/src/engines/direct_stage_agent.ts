@@ -28,7 +28,7 @@ import { EventsLog, type AgentRunner, type CommandRecord, type TurnOutcome } fro
 import type { RunApiInfo, Stage } from "../config.ts";
 import type { ResearchFailureCode } from "../research_failure.ts";
 import { MAX_STOP_BLOCKS, MAX_TOTAL_STOP_BLOCKS, StopGuard } from "../stop_guard.ts";
-import { DirectTransportError, chatCompletion, type ChatMessage } from "./direct_transport.ts";
+import { DirectTransportError, chatCompletion, newTransportSessionId, type ChatMessage } from "./direct_transport.ts";
 
 /** 单条工具结果喂回模型的上限。超了给结构化说明,不截断 JSON。 */
 const TOOL_RESULT_CAP = 24_000;
@@ -43,7 +43,7 @@ export interface DirectStageAgentOptions {
   /** 受控工具的运行上下文(运行目录 / 产品根 / 解释器) */
   toolCtx: RunToolsContext;
   /** 模型 API(端点 / 模型名 / 结构化输出能力;不含 key) */
-  api: Pick<RunApiInfo, "baseURL" | "model" | "structuredOutput" | "verified">;
+  api: Pick<RunApiInfo, "baseURL" | "model" | "structuredOutput" | "verified"> & { provider?: string };
   apiKey: string;
   eventsPath: string;
   /** 已知密钥值:落盘前脱敏(纵深防御) */
@@ -118,6 +118,8 @@ export class DirectStageAgent implements AgentRunner {
     const t0 = Date.now();
     const { api, apiKey } = this.opts;
     const model = api.model;
+    // 每个阶段尝试是一段独立对话:整个工具循环与最后的收尾轮共用同一个会话 ID(OpenCode Go 要求稳定)
+    const transportSessionId = newTransportSessionId();
     const maxRounds = this.opts.maxToolRounds ?? 24;
     const guard = new StopGuard(this.opts.toolCtx.runDir, stage, this.opts.stopLimits ?? { maxIdle: MAX_STOP_BLOCKS, maxTotal: MAX_TOTAL_STOP_BLOCKS });
     let stopTerminated: string | null = null;
@@ -167,6 +169,7 @@ export class DirectStageAgent implements AgentRunner {
       try {
         reply = await chatCompletion({
           baseURL: api.baseURL, apiKey, model, messages,
+          provider: api.provider, sessionId: transportSessionId,
           tools: toolSpecs,
           timeoutMs: this.opts.requestTimeoutMs,
           signal,
@@ -252,6 +255,7 @@ export class DirectStageAgent implements AgentRunner {
       try {
         const reply = await chatCompletion({
           baseURL: api.baseURL, apiKey, model, messages,
+          provider: api.provider, sessionId: transportSessionId,
           responseFormat,   // 此时没有 tools,强制结构化才不会挤掉工具调用
           timeoutMs: this.opts.requestTimeoutMs,
           signal,

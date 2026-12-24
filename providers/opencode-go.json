@@ -1,0 +1,23 @@
+{
+  "id": "opencode-go",
+  "name": "OpenCode Go(订阅 API)",
+  "base_url": "https://opencode.ai/inference/go/openai/v1",
+  "env_key": "OPENCODE_API_KEY",
+  "default_model": "deepseek-v4.1-flash",
+  "context_limit_tokens": null,
+  "verified_at": "2026-12-24",
+  "known_incompatibilities": [
+    "OpenCode Go 是订阅制接口：先在 OpenCode Console 订阅 Go / Go Plus / Go Teams 并创建个人 API Key（oc_sk_...）；普通 OpenCode Zen 的 key 不含 Go 额度。",
+    "每个推理请求必须带稳定的 x-opencode-session 请求头（产品已按会话自动发送）；自己写客户端时漏了这个头会收到 400 MissingSessionID。",
+    "请求要带能标识客户端的 User-Agent，不能用通用 HTTP 库 / SDK 的默认值（产品已发送 VibeAStock/<版本>）。",
+    "额度按 5 小时 / 每周 / 每月共享，超限返回限额错误；不会自动改用余额，除非在 Console 打开 Use balance。",
+    "产品还没用真实 key 跑过这家的研究全流程（没有 direct 段 = 未实测）；结构化输出暂按写进提示词处理。"
+  ],
+  "notes": [
+    "2026-12-24 按 OpenCode 官方文档（https://opencode.ai/docs/console/go/ 与 https://opencode.ai/docs/console/gateways/）核实地址与模型名。",
+    "OpenAI 兼容 Chat Completions 根地址：https://opencode.ai/inference/go/openai/v1；旧的 https://opencode.ai/zen/go 仍兼容，新配置用 /inference 路径。",
+    "模型 id：deepseek-v4.1-flash（本模板默认）/ deepseek-v4-pro / kimi-k3 / kimi-k3.1-pro / glm-5.3 / glm-5.4 / qwen3.8-max / qwen3.8-flash / minimax-m3 / mimo-v2.6-flash / gpt-5.6-luna 等；完整列表见 https://opencode.ai/inference/go/v1/models。",
+    "页面接入：在 OpenCode Console 订阅并创建个人 API Key 后，到「接入 AI」→「API 接入」选「OpenCode Go 订阅」填入 key；命令行接入：export OPENCODE_API_KEY=... 后加 --provider opencode-go。",
+    "页面上的 Model 可改成任意 OpenCode Go 模型 id；key 只从环境变量或浏览器本机配置提供，不要写进配置文件。"
+  ]
+}

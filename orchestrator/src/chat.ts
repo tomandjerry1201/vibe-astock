@@ -21,7 +21,7 @@ import path from "node:path";
 import { createToolExecutor, openAssistantBridge, MAX_TOOL_CALLS_PER_TURN, type AssistantTool, type ToolExecutor, type ToolReceipt } from "./assistant_bridge.ts";
 import { gatePatterns } from "./config.ts";
 import { maskKnownSecret } from "./agent_runner.ts";
-import { DirectTransportError, chatCompletion, publicApiFailure, type ChatMessage, type ChatReply, type ChatRequest, type ChatToolCall } from "./engines/direct_transport.ts";
+import { DirectTransportError, chatCompletion, newTransportSessionId, publicApiFailure, type ChatMessage, type ChatReply, type ChatRequest, type ChatToolCall } from "./engines/direct_transport.ts";
 import { complianceGate } from "./gate.ts";
 import { currentPlugin } from "./plugin.ts";
 import { LocalAgentError, runLocalAgent, type LocalAgentId, type RunLocalAgentOptions } from "./local_agent_runtime.ts";
@@ -56,6 +56,8 @@ interface Session {
   turns: { role: "user" | "assistant"; text: string }[];
   lastUsed: number;
   busy: boolean;
+  /** 模型端点要求的对话会话 ID(如 OpenCode Go 的 x-opencode-session):同一会话跨轮保持不变 */
+  transportSessionId: string;
 }
 
 type ApiComplete = (request: ChatRequest) => Promise<ChatReply>;
@@ -308,7 +310,7 @@ async function apiToolResult(executor: ToolExecutor, call: ChatToolCall, budgetL
  */
 async function apiTurn(
   opts: ChatSendOptions, api: ResolvedApiProvider,
-  systemPrompt: string, history: Session["turns"], userContent: string, timeoutMs: number,
+  systemPrompt: string, history: Session["turns"], userContent: string, timeoutMs: number, transportSessionId: string,
 ): Promise<TurnRaw> {
   const complete = opts.apiComplete ?? chatCompletion;
   const deadline = Date.now() + timeoutMs;
@@ -327,6 +329,7 @@ async function apiTurn(
   ];
   const request = (extra: Pick<ChatRequest, "tools" | "responseFormat">) => complete({
     baseURL: api.baseURL, apiKey: api.apiKey, model: api.model, messages,
+    provider: api.name, sessionId: transportSessionId,
     timeoutMs: Math.max(1, deadline - Date.now()), signal: controller.signal, ...extra,
   }).then((reply) => {
     if (reply.finishReason === "length") throw new ChatError("reply_truncated", REPLY_TRUNCATED);
@@ -439,7 +442,7 @@ export async function chatSend(
       if (s) sessions.delete(sessionKey);
       reserveSessionSlot();
     }
-    s = { turns: [], lastUsed: Date.now(), busy: false };
+    s = { turns: [], lastUsed: Date.now(), busy: false, transportSessionId: newTransportSessionId() };
     if (persistent) sessions.set(sessionKey, s);
   }
 
@@ -457,7 +460,7 @@ export async function chatSend(
       const userPrompt = transcript ? `【本会话此前内容】\n${transcript}\n\n【本轮】\n${turnBody}` : turnBody;
       turn = await localAgentTurn(opts, rt.agent, rt.env, systemPrompt, userPrompt, timeoutMs);
     } else {
-      turn = await apiTurn(opts, rt.api, systemPrompt, history, turnBody, timeoutMs);
+      turn = await apiTurn(opts, rt.api, systemPrompt, history, turnBody, timeoutMs, s.transportSessionId);
     }
   } finally {
     if (persistent) s.busy = false;
