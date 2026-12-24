@@ -193,3 +193,10 @@ Python 用安装时建的虚拟环境；mypy 的安装与约定见 [`docs/develo
 - README 不放求职内容;A 股项目的公开材料不提知识星球等付费社群。
 - Star 数属于实时数据:写 README、封面或社交资料前必须重新查询 GitHub;可以展示稳定的整数档(如 `2,200+ Stars`),
   不得把旧快照写成当前精确值。
+
+### 6.7 Git 提交信息
+
+- 提交信息摘要用中文描述具体改动，格式为 `type(scope): 中文摘要`（type/scope 保留英文），
+  例如 `fix(auth): 修复 Safari 默认端口 Origin 登录校验`、`feat(notify): 新增 Bark 推送渠道`。
+- 提交前先看 `git status` 与 `git diff`，只暂存当前任务相关文件；不得提交密钥、`.local/` 私有数据或生成物。
+- 未经仓库主人明确授权不得推送远端；force push、改写已有提交历史须单独授权。

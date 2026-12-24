@@ -51,7 +51,8 @@ v2.0.0 起和 [Vibe Research](https://github.com/simonlin1212/Vibe-Research) 用
 - **AI 接入**：新增 **OpenCode Go 订阅**（OpenCode Console 个人 API Key + OpenAI 兼容端点，自动补齐 `x-opencode-session` 与产品 User-Agent）。
 - **联网搜索**：支持在「接入 AI」页填写 **Exa API Key**（或使用 `VRA_EXA_API_KEY`），用自己的 Exa 账号额度联网搜索；未填沿用免 key 公共通道。
 - **访问控制**：局域网模式加入**单用户登录**（scrypt 密码哈希 + HttpOnly 签名 Cookie，登录页不显示产品名或站点类型信息），未设置密码不会对外监听。
-- **部署方式**：支持**子路径挂载与 HTTPS 反向代理**（`VRA_BASE_PATH=/a/`，配合 nginx 由 443 转发 `/a/`，页面服务器只监听回环）。
+- **通知推送**：在「提醒」页新增 **Bark** 推送渠道（填 Bark 设备 Key，走官方 `https://api.day.app/push`），与系统通知、飞书 / 企业微信 / 钉钉群机器人并列；设备 Key 只存本机、回显打码。
+- **部署方式**：支持**子路径挂载与 HTTPS 反向代理**（`VRA_BASE_PATH=/a/`，配合 nginx 由 443 转发 `/a/`，页面服务器只监听回环），并提供 systemd 守护进程模板 `deploy/vibe-astock.service` 用于开机自启。
 
 上游同步方式：
 
@@ -155,7 +156,7 @@ git merge upstream/main
 <tr><td nowrap>研究工具</td><td nowrap>候选池</td><td>在自选、持仓或指数成分股里按你设的条件逐只核对，每条写明满足、不满足还是缺数据；按代码排列，不排名</td></tr>
 <tr><td nowrap>我的股票</td><td nowrap>自选与持仓</td><td>两个分页。<strong>自选</strong>按名称、拼音或代码批量添加，刷新行情、持续跟踪，A 股显示离交易所异常波动标准还有多远，已持有的标「持有」；<strong>持仓</strong>按交易流水记账，结合行情看持仓、盈亏和收益率，做持仓体检、回看历史大跌期，不能下单交易。点股票名进个股深挖</td></tr>
 <tr><td nowrap>我的股票</td><td nowrap>事件日历</td><td>自选和持仓接下来的财报、解禁、除权除息，和台账里的裁决点、复核日排在一条时间轴上，每条带来源</td></tr>
-<tr><td nowrap>我的股票</td><td nowrap>提醒</td><td>A 股交易日开盘前整理盘前提醒（隔夜外围、连板股公告与停复牌、当天新股），收盘后整理收盘摘要、自选变化和到期的判据，放进收件箱，可推到系统通知或飞书 / 企业微信 / 钉钉群</td></tr>
+<tr><td nowrap>我的股票</td><td nowrap>提醒</td><td>A 股交易日开盘前整理盘前提醒（隔夜外围、连板股公告与停复牌、当天新股），收盘后整理收盘摘要、自选变化和到期的判据，放进收件箱，可推到系统通知、Bark 或飞书 / 企业微信 / 钉钉群</td></tr>
 <tr><td nowrap>资料库</td><td nowrap>我的研报</td><td>导入、查阅和检索自己的资料，围绕资料提问并核对原文</td></tr>
 <tr><td nowrap>资料库</td><td nowrap>研究记录</td><td>按时间回看、搜索和管理研究、回测与辩论报告</td></tr>
 <tr><td nowrap>接入 AI</td><td nowrap>—</td><td>选择订阅或模型 API，测试成功后全站共用；固定在侧栏底部</td></tr>
@@ -327,7 +328,7 @@ K 线下面是「财报前瞻与复盘」（A 股、港股、美股都能看）�
 
 只列事实，不给买卖建议；某块数据没取到就写「没取到」，不写成 0。时刻按北京时间，可以改，也可以关掉；周末和节假日不运行，交易日历取不到时当天不运行，并在收件箱说明。电脑关机或程序没开时不会运行，当天再打开时，过了时刻还没跑的任务会补跑一次。
 
-推送可选：系统通知（macOS、Linux）和飞书、企业微信、钉钉群机器人，不开也照样进收件箱。机器人地址和密钥只存在本机，页面上只显示打码后的样子。可以设静默时段（只进收件箱、不推送）；同一条内容 24 小时内只推一次。
+推送可选：系统通知（macOS、Linux）、**Bark**（填 Bark App 的设备 Key，走官方 `api.day.app`）和飞书、企业微信、钉钉群机器人，不开也照样进收件箱。推送地址、Bark 设备 Key 和签名密钥只存在本机，页面上只显示打码后的样子。可以设静默时段（只进收件箱、不推送）；同一条内容 24 小时内只推一次。
 
 ### 事件日历
 
@@ -407,7 +408,7 @@ A 股最多查 30 只，持有的优先。某个来源没取到会列在「没�
 `VRA_LAN=1 bash scripts/start`；Windows PowerShell 先运行 `node orchestrator\src\set_password.ts --username admin`，
 再设置 `$env:VRA_LAN="1"` 后运行 `scripts/start.ps1`。只开放前端，后端仍绑定回环地址；
 后端已启动时也可运行 `VRA_LAN=1 npm run dev --prefix desktop`。
-**单用户登录**：局域网模式必须先运行 `scripts/set-password --username admin` 设置用户名和密码（密码只保存 scrypt 哈希到 `.local/auth.json`，权限 0600；未设置密码时拒绝对外监听/访问）。未登录访问页面会跳到 `/login`（登录页只显示登录表单，不出现产品名或站点类型），接口返回 401；登录后由 HttpOnly 签名 Cookie 保持 30 天，访问 `/logout` 可退出，重新运行 `scripts/set-password` 会让旧会话全部失效。经 nginx 反代到子路径时可用 `VRA_LAN=1 VRA_LAN_HOST=127.0.0.1 VRA_BASE_PATH=/a/ scripts/start --no-open`，页面与接口都在 `https://<host>/a/` 下，由 nginx 用 HTTPS 转发，不再对外放行 5940。
+**单用户登录**：局域网模式必须先运行 `scripts/set-password --username admin` 设置用户名和密码（密码只保存 scrypt 哈希到 `.local/auth.json`，权限 0600；未设置密码时拒绝对外监听/访问）。未登录访问页面会跳到 `/login`（登录页只显示登录表单，不出现产品名或站点类型），接口返回 401；登录后由 HttpOnly 签名 Cookie 保持 30 天，访问 `/logout` 可退出，重新运行 `scripts/set-password` 会让旧会话全部失效。经 nginx 反代到子路径时可用 `VRA_LAN=1 VRA_LAN_HOST=127.0.0.1 VRA_BASE_PATH=/a/ scripts/start --no-open`，页面与接口都在 `https://<host>/a/` 下，由 nginx 用 HTTPS 转发，不再对外放行 5940。需要开机自启时用 `deploy/vibe-astock.service` 安装 systemd 服务（按实际路径与 `VRA_PUSH_LINK_BASE` 修改后 `systemctl enable --now vibe-astock.service`）。
 **仍建议仅在受信任的局域网开启**：这是单用户工作台，只有一个账号，没有多用户权限隔离；HTTP 不加密，API key、研究资料和交易记录可能明文传输；不要暴露到公网，也不要在不可信网络开启。
 代理先校验浏览器同源，再归一化 Origin；远程模型地址仍须 HTTPS，本机模型可用回环 HTTP。
 详见[模型接入与局域网边界](docs/model-access.md#5-自托管模型局域网与远程访问)。

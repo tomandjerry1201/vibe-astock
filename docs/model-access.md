@@ -198,7 +198,10 @@ HMAC 签名 Cookie(默认 30 天,局域网明文 HTTP 不带 Secure),访问 `/lo
 `VRA_LAN=1 VRA_LAN_HOST=127.0.0.1 VRA_BASE_PATH=/a/`(登录门仍开启,但页面服务器只监听 `127.0.0.1:5940`);
 nginx 用现有 HTTPS 证书转发 `/a/`(保留 `/a/` 前缀,传 `Host`、`X-Forwarded-Proto` 与 WebSocket 升级头)。
 此时页面、接口、登录页都在 `https://<host>/a/` 下,`/a` 跳转到 `/a/`,登录 Cookie 的 Path 为 `/a` 且带 Secure;
-不要再单独对外放行 5940 端口。
+不要再单独对外放行 5940 端口。另设 `VRA_PUSH_LINK_BASE=https://<host>/a`(与页面地址一致),提醒推送里的「打开」链接才会指向对外地址。
+需要开机自启时可用 [`deploy/vibe-astock.service`](../deploy/vibe-astock.service) 作为 systemd 单元:
+复制到 `/etc/systemd/system/vibe-astock.service`(按实际路径 / 地址修改)、`systemctl daemon-reload`、`systemctl enable --now vibe-astock.service`;
+停止/重启用 `systemctl stop|restart vibe-astock.service`,日志用 `journalctl -u vibe-astock.service -f`。
 
 ### 联网搜索与 Exa Key
 
