@@ -403,7 +403,7 @@ If the local status is unclear, run `scripts/doctor` (or `scripts\doctor.ps1` on
 - Built-in provider templates: OpenAI, DeepSeek, Qwen, Zhipu GLM, Kimi, MiMo, and OpenCode Go point to each vendor's official Chat Completions endpoint, plus an untested `selfhosted` placeholder. As of October 11, 2026, none of these templates has been run through the compatibility matrix with a real key, so the interface marks them as "template, untested". Untested templates still work: structured-output requirements go into the prompt, and the product still validates every artifact itself. Only templates tested with a real key are marked "tested".
 - If asked to reconnect, follow the specific error shown (not signed in, login expired, or the connection test failed); not every connection failure means the subscription has expired.
 
-See [docs/model-access.md](docs/model-access.md) and [providers/README.md](providers/README.md).
+See [docs/upstream/model-access.md](docs/upstream/model-access.md) and [providers/README.md](providers/README.md).
 
 **LAN access** (optional, off by default): first set a single-user login password, then run `VRA_LAN=1 bash scripts/start`
 from the repository root. In Windows PowerShell, run `node orchestrator\src\set_password.ts --username admin`, then set
@@ -418,7 +418,7 @@ and expose only `https://<host>/a/` through nginx; do not open port 5940 externa
 **Trusted LANs are still recommended**: this is a single-user workspace with one account, not multi-user isolation.
 HTTP is unencrypted; API keys, research data, and trades may travel in plaintext. Never expose this port publicly or on an untrusted network.
 The proxy checks the browser origin before normalizing it. Remote model endpoints still require HTTPS; loopback HTTP is supported.
-See [model access and LAN boundaries](docs/model-access.md#5-自托管模型局域网与远程访问) (Chinese).
+See [model access and LAN boundaries](docs/upstream/model-access.md#5-自托管模型局域网与远程访问) (Chinese).
 
 </details>
 

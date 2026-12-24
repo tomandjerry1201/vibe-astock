@@ -141,7 +141,7 @@ node orchestrator/src/run.ts --symbol 300308 --market SZ --provider deepseek --p
 🔴 结构化输出写进提示词不算放松要求:**服务端 schema 从来就不是校验边界**。产物合不合规由产品自己校验(阶段过 validator、导入草稿过解析器);
 写进提示词损失的只是命中率(模型更容易写歪、重试次数上升),写歪了照样过不了产品这关。
 
-内置模板、默认模型与每家的已知限制见 [providers/README.md](../providers/README.md)。
+内置模板、默认模型与每家的已知限制见 [providers/README.md](../../providers/README.md)。
 
 ## 4. 兼容矩阵怎么读
 
@@ -199,7 +199,7 @@ HMAC 签名 Cookie(默认 30 天,局域网明文 HTTP 不带 Secure),访问 `/lo
 nginx 用现有 HTTPS 证书转发 `/a/`(保留 `/a/` 前缀,传 `Host`、`X-Forwarded-Proto` 与 WebSocket 升级头)。
 此时页面、接口、登录页都在 `https://<host>/a/` 下,`/a` 跳转到 `/a/`,登录 Cookie 的 Path 为 `/a` 且带 Secure;
 不要再单独对外放行 5940 端口。另设 `VRA_PUSH_LINK_BASE=https://<host>/a`(与页面地址一致),提醒推送里的「打开」链接才会指向对外地址。
-需要开机自启时可用 [`deploy/vibe-astock.service`](../deploy/vibe-astock.service) 作为 systemd 单元:
+需要开机自启时可用 [`deploy/vibe-astock.service`](../../deploy/vibe-astock.service) 作为 systemd 单元:
 复制到 `/etc/systemd/system/vibe-astock.service`(按实际路径 / 地址修改)、`systemctl daemon-reload`、`systemctl enable --now vibe-astock.service`;
 停止/重启用 `systemctl stop|restart vibe-astock.service`,日志用 `journalctl -u vibe-astock.service -f`。
 
@@ -215,13 +215,13 @@ AI 联网搜索默认走 Exa 免 key 公共 MCP(`mcp.exa.ai/mcp`),读网页走 J
 ### 远程访问(部署在云端电脑上)
 
 在你自己的云端电脑上用 `scripts/start --remote` 启动:页面带访问口令门(分享链接换 HttpOnly cookie)与来源校验,本机 API 仍只听回环。
-**只用 https 公网地址**,否则使用者在页面里填的 API key 会明文传输。远程模式目前只支持 macOS / Linux。完整步骤见 [AGENTS.md §3](../AGENTS.md)。
+**只用 https 公网地址**,否则使用者在页面里填的 API key 会明文传输。远程模式目前只支持 macOS / Linux。完整步骤见 [AGENTS.md §3](../../AGENTS.md)。
 
 ## 6. 加一家新的 provider
 
 1. 复制一份产品模板到 `<数据根>/providers/<id>.json`(默认 `.local/providers/`,同结构、优先级高于产品模板);`id` 小写字母开头,只含 `a-z0-9_-`,且与文件名一致。
 2. 填 `name`、`base_url`(Chat Completions 根地址,请求发往 `{base_url}/chat/completions`)、`env_key`(大写变量名,不得借用 `PATH` / `HOME` 等系统变量名)、`default_model`;
-   可选 `context_limit_tokens` / `known_incompatibilities` / `verified_at` / `notes`。字段与硬约束见 [providers/README.md](../providers/README.md)。
+   可选 `context_limit_tokens` / `known_incompatibilities` / `verified_at` / `notes`。字段与硬约束见 [providers/README.md](../../providers/README.md)。
 3. `export <env_key>=...` 后跑兼容矩阵,按结果写 `direct` 段(`supported` / `structured_output` / `verified_at`)。
 
 v1 的旧引擎字段(`wire_api`、`auth_modes`、`responses_support`、`http_headers` 等)在旧覆盖模板里仍能加载,但一律不用。
@@ -250,4 +250,4 @@ v1(≤ v1.2.0)用内置的 Codex Harness 跑 Agent:Codex 订阅走产品专用�
 - 2026-09-05 真实六阶段运行与业务验收:[M8 / M12](跨来源业务验收_M12_2026-09-05.md)、[M14](完整版本机验收_M14_2026-09-05.md)、
   [深度研究取消](深度研究取消验收_2026-09-05.md)、[运行隔离与辩论中止](运行隔离与辩论中止验收_2026-09-05.md)。
 
-v2 的实测记录写进各模板的 `direct` 段与 [CHANGELOG](../CHANGELOG.md)。
+v2 的实测记录写进各模板的 `direct` 段与 [CHANGELOG](../../CHANGELOG.md)。

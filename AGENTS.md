@@ -99,11 +99,11 @@ scripts/start --remote --no-open --public-url https://<平台给页面端口(默
 | 盯盘、情绪复盘、交易日志的页面与服务;定时提醒(盘前提醒、收盘摘要等) | `desktop/src/verticals/finance/shortline/`、`desktop/src/verticals/finance/journal/`、`orchestrator/src/finance/`(定时任务在 `schedule.ts`) |
 | 整体架构、编排器、命令行跑一次研究 | [`orchestrator/README.md`](orchestrator/README.md) |
 | 让你自己的 Agent 直接调取数与研究(MCP 8 个工具、本机 HTTP API) | [`orchestrator/README.md`](orchestrator/README.md)「服务层与接口」 |
-| 模型接入、provider 模板、兼容性测试 | [`docs/model-access.md`](docs/model-access.md)、[`providers/README.md`](providers/README.md) |
+| 模型接入、provider 模板、兼容性测试 | [`docs/upstream/model-access.md`](docs/upstream/model-access.md)、[`providers/README.md`](providers/README.md) |
 | 取数脚本、端点与数据源 | [`.agents/skills/data-access/SKILL.md`](.agents/skills/data-access/SKILL.md) |
 | 确定性计算函数契约 | [`calc/SPEC.md`](calc/SPEC.md) |
 | 研究运行的磁盘契约(manifest / evidence / calculations / report) | [`methodology/constitution.md`](methodology/constitution.md) §4 |
-| 开发期验证 | [`docs/development-validation.md`](docs/development-validation.md) |
+| 开发期验证 | [`docs/upstream/development-validation.md`](docs/upstream/development-validation.md) |
 
 ## 5. 改代码前
 
@@ -113,7 +113,7 @@ cd ../desktop && npm test && npm run build
 cd .. && python -m pytest calc/tests backtest/tests .agents/skills/data-access/scripts/tests -q && python -m mypy
 ```
 
-Python 用安装时建的虚拟环境；mypy 的安装与约定见 [`docs/development-validation.md`](docs/development-validation.md)。
+Python 用安装时建的虚拟环境；mypy 的安装与约定见 [`docs/upstream/development-validation.md`](docs/upstream/development-validation.md)。
 
 - 新写的界面测试用 `desktop/test/helpers/render.ts` 把组件渲染出来，断言用户看得到的内容；不要再新增比对源码文字的断言（「绝不能出现」类规则除外）。写法见同一份文档。
 - `orchestrator/src/` 里除 `src/finance/` 外是垂类无关的 Core:不许出现行业词(注释也算),纯净度测试会拦。

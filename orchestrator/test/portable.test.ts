@@ -217,8 +217,8 @@ test("免安装包:启动脚本只用包里的依赖;没解压完整就双击时
 });
 
 test("免安装包:进包的文件名都是 ASCII;docs/ 下中文名的历史记录不进包,别处出现就停", () => {
-  const { keep, skipped } = packFiles(["README.md", "docs/model-access.md", "docs/发布验收_M40.md", "orchestrator/src/a.ts"]);
-  assert.deepEqual(keep, ["README.md", "docs/model-access.md", "orchestrator/src/a.ts"]);
+  const { keep, skipped } = packFiles(["README.md", "docs/upstream/model-access.md", "docs/发布验收_M40.md", "orchestrator/src/a.ts"]);
+  assert.deepEqual(keep, ["README.md", "docs/upstream/model-access.md", "orchestrator/src/a.ts"]);
   assert.deepEqual(skipped, ["docs/发布验收_M40.md"]);
   assert.throws(() => packFiles(["README.md", ".agents/skills/中文.md"]), /不是 ASCII.*\.agents\/skills\/中文\.md/);
   assert.throws(() => packFiles(["a\tb.ts"]), /不是 ASCII/, "控制字符也不行");

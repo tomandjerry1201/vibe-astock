@@ -380,7 +380,7 @@ A 股最多查 30 只，持有的优先。某个来源没取到会列在「没�
 - 内置供应商模板：OpenAI、DeepSeek、通义千问、智谱 GLM、Kimi、MiMo 指向各家官方 Chat Completions 地址，另有一个未实测的 `selfhosted` 自托管占位模板。截至 2026-10-11，这些模板都还没用真实 key 跑过兼容矩阵，界面标「有模板·未实测」。未实测照样能用：结构化要求写进提示词，产物仍由产品自己校验；用真实 key 实测过的模板才标「已实测」。
 - 出现重新连接提示时，按页面上的具体错误处理（未登录、登录失效或连接测试没通过），不要都当成订阅过期。
 
-详细说明见 [docs/model-access.md](docs/model-access.md) 和 [providers/README.md](providers/README.md)。
+详细说明见 [docs/upstream/model-access.md](docs/upstream/model-access.md) 和 [providers/README.md](providers/README.md)。
 
 **局域网访问**（可选，默认关闭）：从仓库根目录运行 `VRA_LAN=1 bash scripts/start`；Windows PowerShell
 先设置 `$env:VRA_LAN="1"`，再运行 `scripts/start.ps1`。只开放前端，后端仍绑定回环地址；
@@ -388,7 +388,7 @@ A 股最多查 30 只，持有的优先。某个来源没取到会列在「没�
 **仅限受信任的局域网**：这是单用户工作台共享，不是账号隔离，网络内能访问端口的人都能操作。
 HTTP 不加密，API key、研究资料和交易记录可能明文传输；不要暴露到公网，也不要在不可信网络开启。
 代理先校验浏览器同源，再归一化 Origin；远程模型地址仍须 HTTPS，本机模型可用回环 HTTP。
-详见[模型接入与局域网边界](docs/model-access.md#5-自托管模型局域网与远程访问)。
+详见[模型接入与局域网边界](docs/upstream/model-access.md#5-自托管模型局域网与远程访问)。
 
 </details>
 
