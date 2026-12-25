@@ -5,10 +5,9 @@
  * getReport 三个端口，并把六阶段运行状态投影为统一 TaskEvent。
  */
 import { randomUUID } from "node:crypto";
-import fs from "node:fs";
 
-import { atomicWrite, readJsonIfExists, restrictPrivateFile } from "../fsutil.ts";
-import { getReport, researchStatus, safePath, startResearch, ServiceError, type RunStatus, type ServiceContext,
+import { openDb, tx } from "../db.ts";
+import { getReport, researchStatus, startResearch, ServiceError, type RunStatus, type ServiceContext,
   type StartResult } from "../service.ts";
 import { isTrustedRouteDecision, type ExecutionEngine, type ExecutionResumeRef, type RouteDecision,
   type AgentEngineFamily, type TaskEvent } from "../task_router.ts";
@@ -71,9 +70,9 @@ const REPORT_ID_RE = /^[0-9a-f]{32}$/;
 // 设硬上限而不是永久 queued，避免配置/宪法错误发生在 prepareRunDir 前时前端无限轮询。
 const STARTUP_GRACE_MS = 60_000;
 
-function bindingPath(ctx: Pick<ServiceContext, "dataRoot">, runId: string): string {
-  if (!RUN_ID_RE.test(runId)) throw new DeepExecutionError("resume_not_found", "Deep 运行编号无效");
-  return safePath(ctx, "task-runs", `${runId}.json`);
+function assertRunId(runId: string): string {
+  if (typeof runId !== "string" || !RUN_ID_RE.test(runId)) throw new DeepExecutionError("resume_not_found", "Deep 运行编号无效");
+  return runId;
 }
 
 function validBinding(value: unknown, runId: string): value is DeepRunBinding {
@@ -89,15 +88,62 @@ function validBinding(value: unknown, runId: string): value is DeepRunBinding {
 }
 
 function readBinding(ctx: Pick<ServiceContext, "dataRoot">, runId: string): DeepRunBinding {
-  const value = readJsonIfExists<unknown>(bindingPath(ctx, runId));
+  assertRunId(runId);
+  let row: Record<string, unknown> | undefined;
+  try {
+    const db = openDb(ctx.dataRoot);
+    row = db.prepare(
+      "SELECT run_id, task_id, route_fingerprint, symbol, market, report_ids, created_at FROM deep_task_runs WHERE run_id = ?",
+    ).get(runId) as Record<string, unknown> | undefined;
+  } catch {
+    throw new DeepExecutionError("resume_not_found", "找不到可恢复的 Deep 任务绑定");
+  }
+  if (!row) throw new DeepExecutionError("resume_not_found", "找不到可恢复的 Deep 任务绑定");
+  let reportIds: unknown;
+  try {
+    reportIds = JSON.parse(String(row.report_ids ?? ""));
+  } catch {
+    throw new DeepExecutionError("resume_not_found", "找不到可恢复的 Deep 任务绑定");
+  }
+  const value: Record<string, unknown> = {
+    schema_version: 1,
+    run_id: row.run_id,
+    task_id: row.task_id,
+    route_fingerprint: row.route_fingerprint,
+    symbol: row.symbol,
+    market: row.market,
+    report_ids: reportIds,
+    created_at: row.created_at,
+  };
   if (!validBinding(value, runId)) throw new DeepExecutionError("resume_not_found", "找不到可恢复的 Deep 任务绑定");
   return value;
 }
 
 function saveBinding(ctx: Pick<ServiceContext, "dataRoot">, binding: DeepRunBinding): void {
-  const file = bindingPath(ctx, binding.run_id);
-  atomicWrite(file, JSON.stringify(binding, null, 2) + "\n");
-  restrictPrivateFile(file);
+  assertRunId(binding.run_id);
+  const db = openDb(ctx.dataRoot);
+  tx(db, () => {
+    db.prepare(
+      "INSERT INTO deep_task_runs (run_id, task_id, route_fingerprint, symbol, market, report_ids, created_at) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?) " +
+        "ON CONFLICT(run_id) DO UPDATE SET task_id = excluded.task_id, route_fingerprint = excluded.route_fingerprint, " +
+        "symbol = excluded.symbol, market = excluded.market, report_ids = excluded.report_ids, created_at = excluded.created_at",
+    ).run(
+      binding.run_id,
+      binding.task_id,
+      binding.route_fingerprint,
+      binding.symbol,
+      binding.market,
+      JSON.stringify(binding.report_ids),
+      binding.created_at,
+    );
+  });
+}
+
+function deleteBinding(ctx: Pick<ServiceContext, "dataRoot">, runId: string): void {
+  if (!RUN_ID_RE.test(runId)) return;
+  const db = openDb(ctx.dataRoot);
+  db.prepare("DELETE FROM deep_task_runs WHERE run_id = ?").run(runId);
 }
 
 function event(runId: string, taskId: string, sequence: number, type: TaskEvent["type"],
@@ -161,7 +207,7 @@ export class DeepResearchEngine implements ExecutionEngine {
           run_id: runId }, { taskObjective: route.task.objective, reportIds: target.reportIds,
           reportRevisions: target.reportRevisions, ...(this.#runtimeLlm ? { runtimeLlm: this.#runtimeLlm } : {}) });
       } catch (error) {
-        try { fs.unlinkSync(bindingPath(this.#ctx, runId)); } catch { /* 启动失败清理尽力而为；原错误优先 */ }
+        try { deleteBinding(this.#ctx, runId); } catch { /* 启动失败清理尽力而为；原错误优先 */ }
         throw error;
       }
       yield event(runId, route.task.id, ++sequence, "started", {

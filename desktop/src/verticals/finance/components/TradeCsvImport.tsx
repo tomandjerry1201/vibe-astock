@@ -167,7 +167,7 @@ export function TradeCsvImport({ method, hide, onDone }: { method: CostMethod; h
       <button onClick={() => setOpen((o) => !o)} aria-expanded={open} className="flex w-full items-center gap-2 text-left">
         <Table2 className="h-4 w-4 text-primary" />
         <h3 className="text-sm font-semibold">批量导入流水（CSV / 复制粘贴）</h3>
-        <span className="text-xs text-muted-foreground">在本机解析，不发给 AI；写进去之前先备份</span>
+        <span className="text-xs text-muted-foreground">在本机解析，不发给 AI；写进去之前先在本机数据库留备份</span>
         {open ? <ChevronUp className="ml-auto h-4 w-4 text-muted-foreground" /> : <ChevronDown className="ml-auto h-4 w-4 text-muted-foreground" />}
       </button>
       {open && (
@@ -258,7 +258,7 @@ export function TradeCsvImport({ method, hide, onDone }: { method: CostMethod; h
                   {busy && preview ? <Loader2 className="h-4 w-4 animate-spin" /> : null}导入选中的 {chosen.length} 笔
                 </button>
                 <span className="text-[11px] text-muted-foreground">
-                  {rechecking ? "正在按新的勾选重新核对，核对完才能导入。" : "写进去之前先把原文件备份到数据目录；要么全部写进去，要么一笔都不写。"}{skipped > 0 && `有 ${skipped} 笔写进去后不参与计算（原因见上），确认无误再导入。`}
+                  {rechecking ? "正在按新的勾选重新核对，核对完才能导入。" : "写进去之前先在本机数据库留备份；要么全部写进去，要么一笔都不写。"}{skipped > 0 && `有 ${skipped} 笔写进去后不参与计算（原因见上），确认无误再导入。`}
                 </span>
               </div>
             </>

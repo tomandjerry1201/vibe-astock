@@ -5,12 +5,13 @@ import path from "node:path";
 import test from "node:test";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
-import { reserveResearch, requestResearchCancellation, researchCancellationRequested, readResearchControl, updateResearchControl, watchResearchCancellation } from "../src/research_control.ts";
+import { reserveResearch, requestResearchCancellation, researchCancellationRequested, researchDecision, readResearchControl, updateResearchControl, watchResearchCancellation } from "../src/research_control.ts";
 import { runResearchProcess } from "../src/research_process.ts";
 import { LocalAgentError, runLocalAgent } from "../src/local_agent_runtime.ts";
 import { researchStatus, cancelResearch, startResearch, type ServiceContext } from "../src/service.ts";
 import { runFetchScripts, type Ledger } from "../src/fetchrun.ts";
 import { makeConfig } from "../src/config.ts";
+import { cleanupDataRoot, execSql, replaceDbWithSymlink } from "./helpers/storage.ts";
 import "../src/finance/register.ts";
 
 const waitUntil = async (predicate: () => boolean, ms = 8000) => {
@@ -29,7 +30,7 @@ test("研究 worker 正常返回也停止 stdio 独立的后代", { skip: proces
     assert.equal(result.error, undefined);
     const pid = Number(fs.readFileSync(pidFile, "utf8"));
     await waitUntil(() => { try { process.kill(pid, 0); return false; } catch { return true; } });
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  } finally { cleanupDataRoot(root); }
 });
 
 test("逐个取数在取消后不启动下一脚本，保留前一个真实账本", { skip: process.platform === "win32" }, async () => {
@@ -47,13 +48,13 @@ test("逐个取数在取消后不启动下一脚本，保留前一个真实账�
     assert.deepEqual(Object.keys(ledger), ["fetch_profile"]);
     assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(path.join(cfg.runDir, "fetch/_ledger.json"), "utf8"))), ["fetch_profile"]);
     assert.equal(fs.existsSync(path.join(cfg.runDir, "fetch/fetch_quote.json")), false);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  } finally { cleanupDataRoot(root); }
 });
 
 test("真实启动失败会收口状态；重用编号不启动第二个 worker", async () => {
   const root = fresh();
+  const ctx: ServiceContext = { repoRoot: root, dataRoot: path.join(root, "data"), node: path.join(root, "missing-node"), python: "python3" };
   try {
-    const ctx: ServiceContext = { repoRoot: root, dataRoot: path.join(root, "data"), node: path.join(root, "missing-node"), python: "python3" };
     // 这条测的是进程拉不起来时的收口,与 AI 接入无关 ⇒ no_agent(v2 没有默认大脑,不给就会先报未接入)
     const result = startResearch(ctx, { symbol: "300308", run_id: "spawn-failed", endpoints: "core", no_agent: true });
     assert.equal(result.pid, undefined);
@@ -65,7 +66,7 @@ test("真实启动失败会收口状态；重用编号不启动第二个 worker"
     fs.writeFileSync(path.join(oldRun, "manifest.json"), JSON.stringify({ finished_at: "yesterday", status: "complete" }));
     assert.throws(() => startResearch(ctx, { symbol: "300308", run_id: "legacy", overwrite: true, no_agent: true }), /编号已使用/);
     assert.equal(readResearchControl(ctx.dataRoot, "legacy"), null);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  } finally { cleanupDataRoot(ctx.dataRoot, root); }
 });
 
 test("取消与最终归档有原子先后边界，不依赖轮询计时器", () => {
@@ -87,7 +88,7 @@ test("取消与最终归档有原子先后边界，不依赖轮询计时器", ()
       assert.equal(finishing.signal.aborted, false);
       assert.equal(researchCancellationRequested(root, "finalize-first"), false);
     } finally { finishing.close(); }
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  } finally { cleanupDataRoot(root); }
 });
 
 test("本机订阅 Agent 被外部取消:强制停止忽略 SIGTERM 的 CLI 及其子进程,并如实报 agent_cancelled", { skip: process.platform === "win32" }, async () => {
@@ -104,7 +105,7 @@ test("本机订阅 Agent 被外部取消:强制停止忽略 SIGTERM 的 CLI 及�
     ac.abort(new Error("stop-agent-tree"));
     await rejected;
     await waitUntil(() => { try { process.kill(pid, 0); return false; } catch { return true; } });
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  } finally { cleanupDataRoot(root); }
 });
 
 test("取消请求可跨服务上下文恢复，只有 worker 确认后才显示已取消", async () => {
@@ -127,11 +128,12 @@ test("取消请求可跨服务上下文恢复，只有 worker 确认后才显示
     assert.throws(() => watchResearchCancellation(root, "r1", control.token), /身份不匹配/);
     assert.throws(() => cancelResearch(ctx, "../r1"), /run-id/);
     assert.throws(() => cancelResearch(ctx, "unmanaged"), /无法安全取消/);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  } finally { cleanupDataRoot(root); }
 });
 
-test("控制链接、损坏记录与旧身份拒绝；取消不会覆盖已完成状态", () => {
+test("控制记录损坏与数据库路径链接拒绝；取消不会覆盖已完成状态", () => {
   const root = fresh();
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "vra-cancel-outside-"));
   try {
     const control = reserveResearch(root, "done");
     assert.throws(() => watchResearchCancellation(root, "done", "wrong"), /身份不匹配/);
@@ -140,13 +142,27 @@ test("控制链接、损坏记录与旧身份拒绝；取消不会覆盖已完�
     assert.equal(researchCancellationRequested(root, "done"), false);
     assert.equal(readResearchControl(root, "done")?.state, "complete");
     reserveResearch(root, "broken");
-    fs.writeFileSync(path.join(root, "research-control/broken/owner.json"), "{}");
+    execSql(root, "UPDATE research_control SET state = ? WHERE run_id = ?", ["bad", "broken"]);
     assert.throws(() => readResearchControl(root, "broken"), /损坏/);
-    if (process.platform !== "win32") {
-      fs.symlinkSync(root, path.join(root, "research-control/link"));
-      assert.throws(() => readResearchControl(root, "link"), /链接/);
-    }
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    fs.writeFileSync(path.join(outside, "victim.sqlite3"), "不要动我\n");
+    replaceDbWithSymlink(root, path.join(outside, "victim.sqlite3"));
+    assert.throws(() => readResearchControl(root, "link"), /链接/);
+  } finally { cleanupDataRoot(root, outside); }
+});
+
+test("C-04 迁移入库的 research_control / research_decisions 行可直接读取与取消", () => {
+  const root = fresh();
+  try {
+    execSql(root, "INSERT INTO research_control (run_id, token, state, updated_at, finished_at) VALUES (?, ?, ?, ?, ?)",
+      ["migrated-run", "11111111-1111-4111-8111-111111111111", "running", "2026-12-24T09:00:00+08:00", null]);
+    execSql(root, "INSERT INTO research_decisions (run_id, decision, created_at) VALUES (?, ?, ?)",
+      ["migrated-run", "cancel", "2026-12-24T09:01:00+08:00"]);
+    assert.deepEqual(readResearchControl(root, "migrated-run"), {
+      token: "11111111-1111-4111-8111-111111111111", state: "running", finished_at: null,
+    });
+    assert.equal(researchDecision(root, "migrated-run"), "cancel");
+    assert.equal(researchCancellationRequested(root, "migrated-run"), true);
+  } finally { cleanupDataRoot(root); }
 });
 
 test("真实取数进程传输：成功、启动失败、超时、输出超限与预取消", async () => {
@@ -159,7 +175,7 @@ test("真实取数进程传输：成功、启动失败、超时、输出超限�
     assert.equal((await runResearchProcess(process.execPath, ["-e", "console.log('x'.repeat(10000))"], { ...opts, maxBuffer: 100 })).error?.code, "ENOBUFS");
     await assert.rejects(runResearchProcess(process.execPath, ["-e", "require('fs').writeFileSync('spawned','x')"], { ...opts, signal: AbortSignal.abort(new Error("pre-cancel")) }), /pre-cancel/);
     assert.equal(fs.existsSync(path.join(root, "spawned")), false);
-  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  } finally { cleanupDataRoot(root); }
 });
 
 test("真实跨进程请求停止取数进程树，并在停止后回写确认", { skip: process.platform === "win32" }, async () => {
@@ -187,5 +203,5 @@ finally{watch.close();}`);
     await waitUntil(() => readResearchControl(root, "tree")?.state === "cancelled");
     assert.equal(await closed, 0, stderr);
     await waitUntil(() => { try { process.kill(pid, 0); return false; } catch { return true; } });
-  } finally { child.kill("SIGKILL"); fs.rmSync(root, { recursive: true, force: true }); }
+  } finally { child.kill("SIGKILL"); cleanupDataRoot(root); }
 });

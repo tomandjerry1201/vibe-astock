@@ -15,6 +15,7 @@ import { ledgerInsertMany, ledgerUpsert, type ServiceContext } from "../src/serv
 import { listViews } from "../src/views.ts";
 import { boardOf, journalEnvironment } from "../src/finance/journal/environment.ts";
 import type { ZtStock } from "../src/finance/review_tiers.ts";
+import { cleanupDataRoot } from "./helpers/storage.ts";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const PY = process.env.VRA_PYTHON ?? detectPython(REPO) ?? detectPython(path.join(REPO, "..")) ?? "python3";
@@ -74,7 +75,7 @@ function fakeCtx(): ServiceContext & { setCfg(c: unknown): void; calls(): Call[]
     calls: () => { try { return fs.readFileSync(path.join(repo, "calls.log"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as Call); } catch { return []; } },
   };
 }
-const cleanup = (ctx: ServiceContext) => fs.rmSync(ctx.repoRoot, { recursive: true, force: true });
+const cleanup = (ctx: ServiceContext) => { cleanupDataRoot(ctx.dataRoot); fs.rmSync(ctx.repoRoot, { recursive: true, force: true }); };
 const round = (symbol: string, buy: string, sell: string | null, bp: number, sp: number) => [
   { symbol, type: "buy", date: buy, shares: 100, price: bp, fee: 0 },
   ...(sell ? [{ symbol, type: "sell", date: sell, shares: 100, price: sp, fee: 0 }] : []),

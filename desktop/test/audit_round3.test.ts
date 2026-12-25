@@ -21,7 +21,8 @@ test("C1 批量导入：写进去了、重读持仓失败 → 报「已经导入
       assert.ok(e instanceof ApiError);
       assert.equal(e.code, SAVED_REFRESH_FAILED);
       assert.match(e.message, /已经导入 2 笔/);
-      assert.match(e.message, /持仓导入备份-2026-10-10/);
+      assert.match(e.message, /导入前的备份标识为 ledger\/持仓导入备份-2026-10-10/);
+      assert.doesNotMatch(e.message, /数据目录|原文件/);
       assert.match(e.message, /不要再导入一次/);
       return true;
     });

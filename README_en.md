@@ -9,7 +9,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
-  <a href="CHANGELOG.md"><img alt="Source v2.2.0" src="https://img.shields.io/badge/source-v2.2.0-F35D2B"></a>
+  <a href="CHANGELOG.md"><img alt="Source v2.3.0" src="https://img.shields.io/badge/source-v2.3.0-F35D2B"></a>
   <img alt="China A-shares, short-term" src="https://img.shields.io/badge/market-China%20A--shares-c92a2a">
   <img alt="230 data endpoints" src="https://img.shields.io/badge/data-230%20endpoints-2f9e44">
   <img alt="AI: Claude Code, Codex, WorkBuddy, or a model API" src="https://img.shields.io/badge/AI-Claude%20Code%20%7C%20Codex%20%7C%20WorkBuddy%20%7C%20API-black">
@@ -441,7 +441,7 @@ See [model access and LAN boundaries](docs/upstream/model-access.md#5-自托管�
 Windows (PowerShell or Command Prompt):
 
 ```bat
-git clone https://github.com/tomandjerry1201/vibe-astock.git vibe-astock
+git clone https://github.com/simonlin1212/vibe-astock.git vibe-astock
 cd vibe-astock
 scripts\setup-windows.cmd
 scripts\start.cmd
@@ -450,7 +450,7 @@ scripts\start.cmd
 macOS / Linux:
 
 ```bash
-git clone https://github.com/tomandjerry1201/vibe-astock.git vibe-astock
+git clone https://github.com/simonlin1212/vibe-astock.git vibe-astock
 cd vibe-astock
 scripts/setup
 scripts/start

@@ -8,11 +8,11 @@
  * 所有路径都关闭会话落盘与用户配置；没有等价隔离参数的 CLI 不能把按钮点亮。
  */
 import { execFile, spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { kvDelete, kvGet, kvSet, openDb, tx } from "./db.ts";
 import { settleOwnedProcessGroup } from "./research_process.ts";
 
 const execFileAsync = promisify(execFile);
@@ -189,20 +189,34 @@ export function codeBuddyNativeCandidates(
   ].filter(Boolean))];
 }
 
-/** 设置页里手动指定的 CLI 位置存在 <数据根>/local-agents.json;每个入口启动时用 loadSavedAgentPaths 读进来。 */
+/** 旧版设置文件名(仅供迁移工具参考);现在位置存在主库 kv 表固定键 `local_agent_paths`。 */
 export const AGENT_PATHS_FILE = "local-agents.json";
+/** 主库 kv 表里保存手动 CLI 位置的固定键(迁移工具用同一键) */
+export const AGENT_PATHS_KEY = "local_agent_paths";
 const MAX_AGENT_PATH = 1024;
+const DB_FILE_NAME = "data.sqlite3";
 let savedCodeBuddyBin: string | null = null;
 
+function hasAgentPathsDb(dataRoot: string): boolean {
+  try {
+    const base = fs.existsSync(dataRoot) ? fs.realpathSync(dataRoot) : path.resolve(dataRoot);
+    fs.lstatSync(path.join(base, DB_FILE_NAME));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * 读设置页保存的 CodeBuddy 位置。文件没有、读不懂或内容不合格一律当没设(回到自动检测):
- * 一个设置文件坏了不能拖垮后台、研究或体检的启动。
+ * 读设置页保存的 CodeBuddy 位置。记录没有、读不懂或内容不合格一律当没设(回到自动检测):
+ * 一个设置记录坏了不能拖垮后台、研究或体检的启动。
  */
 export function loadSavedAgentPaths(dataRoot: string): void {
   savedCodeBuddyBin = null;
   try {
-    const parsed: unknown = JSON.parse(fs.readFileSync(path.join(dataRoot, AGENT_PATHS_FILE), "utf8"));
-    const bin = parsed && typeof parsed === "object" ? (parsed as { codebuddy_bin?: unknown }).codebuddy_bin : undefined;
+    if (!hasAgentPathsDb(dataRoot)) return;
+    const parsed = kvGet<{ codebuddy_bin?: unknown } | null>(openDb(dataRoot), AGENT_PATHS_KEY);
+    const bin = parsed && typeof parsed === "object" ? parsed.codebuddy_bin : undefined;
     if (typeof bin === "string" && path.isAbsolute(bin) && bin.length <= MAX_AGENT_PATH && !/[\0\r\n]/.test(bin)) savedCodeBuddyBin = bin;
   } catch {
     // 没有或读不懂:按自动检测
@@ -474,7 +488,7 @@ const insideDir = (child: string, parent: string) => {
 const realpathOr = (value: string) => { try { return fs.realpathSync.native(value); } catch { return path.resolve(value); } };
 
 /**
- * 设置页「指定 WorkBuddy 位置」:解析 → 写 <数据根>/local-agents.json → 重新检测并返回状态。
+ * 设置页「指定 WorkBuddy 位置」:解析 → 写主库 kv 固定键 `local_agent_paths` → 重新检测并返回状态。
  * input 为 null / 空 = 清除,回到自动检测。检测不通过也照样保存:状态卡会如实显示卡在哪一步。
  * 环境变量 CODEBUDDY_BIN 设了就以它为准,页面不能改。
  */
@@ -483,9 +497,11 @@ export async function saveCodeBuddyLocation(dataRoot: string, input: string | nu
   if (String(env.CODEBUDDY_BIN ?? "").trim()) {
     throw new LocalAgentError("agent_path_env_locked", "CodeBuddy 的位置已由环境变量 CODEBUDDY_BIN 指定；要改请改这个变量");
   }
-  const file = path.join(dataRoot, AGENT_PATHS_FILE);
   if (input === null || !String(input).trim()) {
-    fs.rmSync(file, { force: true });
+    if (hasAgentPathsDb(dataRoot)) {
+      const db = openDb(dataRoot);
+      tx(db, () => { kvDelete(db, AGENT_PATHS_KEY); });
+    }
     savedCodeBuddyBin = null;
     return probe(env);
   }
@@ -494,11 +510,8 @@ export async function saveCodeBuddyLocation(dataRoot: string, input: string | nu
   if (insideDir(realpathOr(bin), realpathOr(dataRoot))) {
     throw new LocalAgentError("bad_agent_path", "不能指定到产品数据目录里的程序");
   }
-  fs.mkdirSync(dataRoot, { recursive: true });
-  const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify({ codebuddy_bin: bin, saved_at: new Date().toISOString() }, null, 2)}\n`, { mode: 0o600, flag: "wx" });
-  try { fs.renameSync(tmp, file); }
-  catch (error) { fs.rmSync(tmp, { force: true }); throw error; }
+  const db = openDb(dataRoot);
+  tx(db, () => { kvSet(db, AGENT_PATHS_KEY, { codebuddy_bin: bin, saved_at: new Date().toISOString() }); });
   savedCodeBuddyBin = bin;
   return probe(env);
 }

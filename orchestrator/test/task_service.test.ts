@@ -3,7 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import "../src/finance/register.ts";
@@ -13,6 +13,9 @@ import { resumeUnifiedTask, runUnifiedTask } from "../src/task_service.ts";
 import type { DeepResearchBackend } from "../src/engines/deep_engine.ts";
 import { FinanceDeepTargetResolver } from "../src/finance/deep_target.ts";
 import { ServiceError, type ServiceContext } from "../src/service.ts";
+import { resetStorage } from "./helpers/storage.ts";
+
+after(() => resetStorage());
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "vra-task-service-"));

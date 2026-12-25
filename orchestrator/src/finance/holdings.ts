@@ -23,6 +23,8 @@ export interface Trade {
   id: string; symbol: string; name: string; account: string; type: string; date: string;
   shares: number | null; price: number | null; fee: number | null; amount: number | null; ratio: number | null;
   note: string; migrated_from: string; created_at: string;
+  /** 交割单导入的可选来源字段(旧记录没有);不参与重放、校验与排序 */
+  broker?: string; source_ref?: string; fee_detail?: string;
 }
 export interface TradeIssue { id: string; symbol: string; date: string; type: string; why: string }
 /** 先进先出的一个买入批次;unit_cost 已含买入费用、已按送转换算 */
@@ -59,11 +61,16 @@ const DAY = /^\d{4}-\d{2}-\d{2}$/;
 const realDay = (s: string) => DAY.test(s) && !Number.isNaN(Date.parse(`${s}T00:00:00Z`)) && new Date(`${s}T00:00:00Z`).toISOString().slice(0, 10) === s;
 
 export function tradeOf(r: LedgerRecord): Trade {
-  return {
+  const out: Trade = {
     id: r.id, symbol: str(r.symbol), name: str(r.name), account: str(r.account), type: str(r.type), date: str(r.date),
     shares: num(r.shares), price: num(r.price), fee: num(r.fee), amount: num(r.amount), ratio: num(r.ratio),
     note: str(r.note), migrated_from: str(r.migrated_from), created_at: str(r.created_at),
   };
+  // 🔴 旧记录没有这些字段:只在非空时附上,保证旧记录的响应对象形状与原来完全一致。
+  if (str(r.broker)) out.broker = str(r.broker);
+  if (str(r.source_ref)) out.source_ref = str(r.source_ref);
+  if (str(r.fee_detail)) out.fee_detail = str(r.fee_detail);
+  return out;
 }
 
 /** 重放顺序:日期 → 同日先送转 → 录入顺序 → id(保证同输入同输出) */

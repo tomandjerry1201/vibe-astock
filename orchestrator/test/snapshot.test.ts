@@ -2,9 +2,18 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 
 import { SNAPSHOT_SCHEMA, listSnapshots, readSnapshot, resetSnapshotMemory, snapshotKey, snapshotUsable, writeSnapshot } from "../src/snapshot.ts";
+import {
+  cleanupDataRoot,
+  corruptDbFile,
+  replaceDbWithSymlink,
+  resetStorage,
+  updateSnapshotRow,
+} from "./helpers/storage.ts";
+
+after(() => resetStorage());
 
 const tmp = (): string => fs.mkdtempSync(path.join(os.tmpdir(), "vra-snap-"));
 const ok = () => true;
@@ -22,11 +31,9 @@ test("快照内存按数据根隔离，等价根路径仍使用同一份缓存",
     assert.equal(readSnapshot<{ owner: string }>(b, k)?.payload.owner, "b");
     resetSnapshotMemory();
     assert.equal(readSnapshot<{ owner: string }>(b, k)?.payload.owner, "b");
-    assert.equal(readSnapshot<{ owner: string }>(a, k)?.payload.owner, "a", "磁盘回填内存也必须隔离");
+    assert.equal(readSnapshot<{ owner: string }>(a, k)?.payload.owner, "a", "数据库回填内存也必须隔离");
   } finally {
-    resetSnapshotMemory();
-    fs.rmSync(a, { recursive: true, force: true });
-    fs.rmSync(b, { recursive: true, force: true });
+    cleanupDataRoot(a, b);
   }
 });
 
@@ -49,6 +56,7 @@ test("🔴 失败与空结果不写快照 —— 一次网络抖动被记住就�
   const valid = (p: { evidence: unknown[] }) => p.evidence.length > 0;
   assert.equal(writeSnapshot(root, k, META, { evidence: [] }, valid), null, "空结果不该被写下来");
   assert.equal(readSnapshot(root, k), null);
+  assert.equal(fs.existsSync(path.join(root, "data.sqlite3")), false, "空结果连库都不创建");
   assert.ok(writeSnapshot(root, k, META, { evidence: [1] }, valid), "真取到了才写");
   assert.ok(readSnapshot(root, k));
 });
@@ -68,26 +76,33 @@ test("结构版本变了旧快照自动作废(不会拿新代码读旧形状)", 
   resetSnapshotMemory();
   const root = tmp();
   const k = snapshotKey("ep", "s");
-  writeSnapshot(root, k, META, { v: 1 }, ok);
-  const f = path.join(root, "snapshots", `${k}.json`);
-  const d = JSON.parse(fs.readFileSync(f, "utf8")) as { schema: number };
-  d.schema = SNAPSHOT_SCHEMA + 1;
-  fs.writeFileSync(f, JSON.stringify(d));
+  const saved = writeSnapshot(root, k, META, { v: 1 }, ok)!;
+  updateSnapshotRow(root, k, {
+    schema_version: SNAPSHOT_SCHEMA + 1,
+    payload: JSON.stringify({ ...saved, schema: SNAPSHOT_SCHEMA + 1 }),
+  });
   resetSnapshotMemory();
   assert.equal(readSnapshot(root, k), null, "版本对不上就当没有,重新取");
+  // 新代码重新取到后 upsert 覆盖旧版本行
+  writeSnapshot(root, k, META, { v: 2 }, ok);
+  resetSnapshotMemory();
+  assert.equal(readSnapshot<{ v: number }>(root, k)?.payload.v, 2);
 });
 
-test("手改坏的快照文件不许当成数据用", () => {
+test("手改坏的快照行不许当成数据用", () => {
   resetSnapshotMemory();
   const root = tmp();
   const k = snapshotKey("ep", "s");
   writeSnapshot(root, k, META, { v: 1 }, ok);
-  const f = path.join(root, "snapshots", `${k}.json`);
   for (const bad of ["{ 不是 JSON", "[]", '{"schema":1}']) {
-    fs.writeFileSync(f, bad);
+    updateSnapshotRow(root, k, { payload: bad }, { ignoreCheck: true });
     resetSnapshotMemory();
     assert.equal(readSnapshot(root, k), null, `坏内容不该被当数据:${bad}`);
   }
+  // 坏的 payload 行不进入列表;手动恢复成合法后才列出来
+  updateSnapshotRow(root, k, { payload: JSON.stringify({ schema: SNAPSHOT_SCHEMA, key: k, endpoint: "ep", symbol: "s", fetched_at: new Date().toISOString(), payload: { v: 3 } }) });
+  resetSnapshotMemory();
+  assert.equal(listSnapshots(root).length, 1);
 });
 
 test("非法快照键拼不出目录穿越", () => {
@@ -100,25 +115,35 @@ test("非法快照键拼不出目录穿越", () => {
   assert.equal(readSnapshot(root, ".."), null);
 });
 
-test("快照目录或文件是符号链接时不读也不写,外面的文件保持不变(第四轮审计 A3)", () => {
+test("主库是符号链接时不读也不写,链接指向的文件保持不变(第四轮审计 A3)", () => {
   resetSnapshotMemory();
   const root = tmp(), outside = tmp();
   const k = snapshotKey("a", "s");
-  fs.symlinkSync(outside, path.join(root, "snapshots"), "dir");
+  const victim = path.join(outside, "victim.sqlite3");
+  fs.writeFileSync(victim, "keep");
+  replaceDbWithSymlink(root, victim);
   assert.equal(writeSnapshot(root, k, { endpoint: "a", symbol: "s" }, { v: 1 }, ok), null);
-  assert.deepEqual(fs.readdirSync(outside), [], "不该跟着链接写到数据目录外面");
-  fs.writeFileSync(path.join(outside, `${k}.json`), JSON.stringify({ schema: SNAPSHOT_SCHEMA, key: k, endpoint: "a", symbol: "s", fetched_at: new Date().toISOString(), payload: { v: 666 } }));
   assert.equal(readSnapshot(root, k), null);
   assert.deepEqual(listSnapshots(root), []);
-  // 目录正常、叶子文件是链接:同样不读不写
-  const root2 = tmp();
-  fs.mkdirSync(path.join(root2, "snapshots"), { recursive: true });
-  const victim = path.join(outside, "victim.json");
-  fs.writeFileSync(victim, "keep");
-  fs.symlinkSync(victim, path.join(root2, "snapshots", `${k}.json`));
-  assert.equal(readSnapshot(root2, k), null);
-  assert.equal(writeSnapshot(root2, k, { endpoint: "a", symbol: "s" }, { v: 1 }, ok), null);
   assert.equal(fs.readFileSync(victim, "utf8"), "keep");
+  // 内存层也不能绕过主库符号链接检查读旧数据
+  replaceDbWithSymlink(root, victim);
+  assert.equal(readSnapshot(root, k), null);
+  cleanupDataRoot(root, outside);
+});
+
+test("数据库损坏时快照按无缓存降级、不覆盖坏库", () => {
+  resetSnapshotMemory();
+  const root = tmp();
+  const k = snapshotKey("a", "s");
+  writeSnapshot(root, k, { endpoint: "a", symbol: "s" }, { v: 1 }, ok);
+  const dbPath = corruptDbFile(root, "坏库内容\n");
+  resetSnapshotMemory();
+  assert.equal(readSnapshot(root, k), null);
+  assert.equal(writeSnapshot(root, k, { endpoint: "a", symbol: "s" }, { v: 2 }, ok), null);
+  assert.deepEqual(listSnapshots(root), []);
+  assert.equal(fs.readFileSync(dbPath, "utf8"), "坏库内容\n", "坏库不能被覆盖/重建");
+  cleanupDataRoot(root);
 });
 
 test("列出快照:按时间倒序,带端点与取数时刻(界面要显示'这页的数据是什么时候的')", () => {

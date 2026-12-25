@@ -8,29 +8,27 @@
  *   - `discard`:用户确认不要的旧记录删掉;
  *   - `import_preview`:从表格导入前预览(不写):逐行说数据对不对、和已记的流水是否一样、写进去以后重放会不会算不了,
  *     以及已记的流水里有哪几笔会因为这批新流水变成算不了(如表格里补了一笔更早的卖出,之后那笔已记的卖出就超了);
- *   - `import`:把勾选的行一次写进台账,**要么全写、要么全不写**,写之前先备份到 `ledger/持仓导入备份-日期/`。
+ *   - `import`:把勾选的行一次写进台账,**要么全写、要么全不写**,写之前先在 `ledger_backups` 备份(position / trade 快照)。
  *
- * 🔴 每次真要写之前,先把 position.json / trade.json 原样复制到 `ledger/持仓迁移备份-日期/`,附恢复说明。
+ * 🔴 每次真要写之前,先把 position / trade 现有记录快照存进 `ledger_backups`(id 沿用 `ledger/持仓迁移备份-日期` 格式)。
  * 🔴 先写流水、回读确认在了,再删旧记录;删之前旧记录被别处改过(Agent / MCP 同时在写)就撤回刚写的流水、留到下次。
  *    中途断掉留下「流水已写、旧记录还在」的,下次迁移只删旧记录(数量、成本对得上才删,对不上算冲突)。
  * 🔴 同一代码已经有用户自己录的流水:不自动转(可能是同一笔持仓记了两遍,也可能是另一个账户),留给用户选。
  * ⚠️ 旧记录没写建立日期的,按迁移当天记,并在备注里写明 —— 收益率从这天算起,用户可以改日期。
  */
-import fs from "node:fs";
-import path from "node:path";
 import { localClock } from "../notify.ts";
-import type { LedgerIssue, LedgerRecord } from "../ledger.ts";
-import { ServiceError, ledgerCheck, ledgerInsertMany, ledgerList, ledgerRemove, ledgerSnapshot, ledgerUpsert, runTool, safePath, type ServiceContext } from "../service.ts";
+import { nowIso } from "../fsutil.ts";
+import { LedgerError, ledgerBackupExists, listRecords, saveLedgerBackup, type LedgerIssue, type LedgerRecord } from "../ledger.ts";
+import { ServiceError, ledgerCheck, ledgerInsertMany, ledgerList, ledgerRemove, ledgerSnapshot, ledgerUpsert, runTool, type ServiceContext } from "../service.ts";
 import { SCHEDULE_TZ } from "./schedule.ts";
 import { COST_METHODS, replayOrder, replayTrades, tradeOf, tradeProblem, type CostMethod, type ReplayResult, type Trade } from "./holdings.ts";
-import { PRODUCT_NAME } from "../brand.ts";
 
 export const BACKUP_PREFIX = "持仓迁移备份";
 export const IMPORT_BACKUP_PREFIX = "持仓导入备份";
 /** 一次最多导入多少行:再多请分几份(也防请求体过大) */
 export const IMPORT_MAX = 1000;
-/** 导入只收这些字段;其余(id、时间戳、migrated_from 等)一律丢掉 */
-const IMPORT_FIELDS = ["symbol", "name", "type", "date", "shares", "price", "fee", "amount", "ratio", "note"] as const;
+/** 导入只收这些字段(含交割单的来源字段 account/broker/source_ref/fee_detail);其余(id、时间戳、migrated_from 等)一律丢掉 */
+const IMPORT_FIELDS = ["symbol", "name", "account", "type", "date", "shares", "price", "fee", "amount", "ratio", "note", "broker", "source_ref", "fee_detail"] as const;
 const MIGRATED_NOTE = "从旧持有记录迁移";
 const UNDATED_NOTE = "旧记录没写建立日期,按迁移当天记";
 const NOTE_MAX = 1000;
@@ -63,7 +61,10 @@ export interface MigrationResult {
 export interface ImportPreviewRow {
   /** 这一行自身的数据不对(写不进去);null = 没问题 */
   problem: string | null;
-  /** existing = 和台账里已有的一笔完全一样;table = 和表格里前面某一行一样(duplicate_of 是那一行的下标) */
+  /**
+   * existing = 和台账里已有的一笔一样;table = 和表格里前面某一行一样(duplicate_of 是那一行的下标)。
+   * 有 source_ref 按 source_ref 判(旧记录无 source_ref 才用旧去重键兜底);没有 source_ref 沿用旧去重键。
+   */
   duplicate: "existing" | "table" | null;
   duplicate_of: number | null;
   /** 按勾选的行写进去以后,重放时这一笔会被跳过的原因(如卖出超过当时持有);null = 能算 */
@@ -165,7 +166,10 @@ export async function holdingsPerf(ctx: ServiceContext, _query: Record<string, s
   return runTool(ctx, "perf", { trades, charts: true }, signal);
 }
 
-/** 备份文件夹名:`持仓迁移备份-YYYY-MM-DD`(导入是 `持仓导入备份-…`),同一天已有就加时分秒,再撞加序号 */
+/**
+ * 备份标识:`ledger/持仓迁移备份-YYYY-MM-DD`(导入是 `ledger/持仓导入备份-…`),同一天已有就加时分秒,再撞加序号。
+ * 重名检查查 `ledger_backups` 表(不再创建目录)。
+ */
 export function backupDir(ctx: ServiceContext, now: Date, prefix: string): string {
   const p = Object.fromEntries(new Intl.DateTimeFormat("en-CA", {
     timeZone: SCHEDULE_TZ, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
@@ -174,35 +178,32 @@ export function backupDir(ctx: ServiceContext, now: Date, prefix: string): strin
   const names = [`${prefix}-${day}`, `${prefix}-${day}-${p.hour}${p.minute}${p.second}`];
   for (let i = 2; i < 100; i++) names.push(`${prefix}-${day}-${p.hour}${p.minute}${p.second}-${i}`);
   for (const n of names) {
-    const dir = safePath(ctx, "ledger", n);
-    if (!fs.existsSync(dir)) return dir;
+    const id = `ledger/${n}`;
+    let exists: boolean;
+    try {
+      exists = ledgerBackupExists(ctx.dataRoot, id);
+    } catch (e) {
+      if (e instanceof LedgerError) throw new ServiceError(e.code, e.message);
+      throw e;
+    }
+    if (!exists) return id;
   }
-  throw new ServiceError("backup_failed", "备份文件夹名用尽,请清理 ledger 里的旧备份后再试");
+  throw new ServiceError("backup_failed", "备份名称用尽,请清理旧的数据库台账备份后再试");
 }
 
 function backup(ctx: ServiceContext, now: Date, why: string, prefix = BACKUP_PREFIX): string {
-  const dir = backupDir(ctx, now, prefix);
-  fs.mkdirSync(dir, { recursive: true });
-  const copied: string[] = [];
-  for (const f of ["position.json", "trade.json"]) {
-    const src = safePath(ctx, "ledger", f);
-    if (fs.existsSync(src)) { fs.copyFileSync(src, path.join(dir, f), fs.constants.COPYFILE_EXCL); copied.push(f); }
+  const id = backupDir(ctx, now, prefix);
+  try {
+    const payload: Record<string, LedgerRecord[]> = {
+      position: listRecords(ctx.dataRoot, "position"),
+      trade: listRecords(ctx.dataRoot, "trade"),
+    };
+    saveLedgerBackup(ctx.dataRoot, { id, reason: why, createdAt: nowIso(now), payload });
+  } catch (e) {
+    if (e instanceof LedgerError) throw new ServiceError(e.code, e.message);
+    throw e;
   }
-  const at = localClock(now, SCHEDULE_TZ);
-  const lines = [
-    `# ${prefix}`, "",
-    `时间:${at.day} ${at.hm}(${SCHEDULE_TZ})`,
-    `原因:${why}`, "",
-    "这个文件夹里是改动前的原样文件:",
-    ...copied.map((f) => `- ${f}${f === "position.json" ? ":旧持有记录(一只一条:数量 + 均价)" : ":改动前的交易流水"}`),
-    ...(copied.includes("trade.json") ? [] : ["- (改动前还没有交易流水,所以没有 trade.json)"]),
-    "",
-    `恢复:先退出 ${PRODUCT_NAME},把这里的文件复制回上一级 ledger 文件夹、覆盖同名文件;`
-      + (copied.includes("trade.json") ? "" : "改动前没有 trade.json 的,把 ledger 里的 trade.json 删掉;") + "再打开就回到改动前。",
-    "",
-  ];
-  fs.writeFileSync(path.join(dir, "README.md"), lines.join("\n"), { flag: "wx" });
-  return path.relative(path.resolve(ctx.dataRoot), dir).split(path.sep).join("/");
+  return id;
 }
 
 const sameJson = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
@@ -342,18 +343,36 @@ export function previewImport(ctx: ServiceContext, rawRows: unknown, rawSelected
   const snap = ledgerSnapshot(ctx);
   const bad = new Set((snap.issues.trade ?? []).map((i) => i.id));
   const existing = (snap.records.trade ?? []).map(tradeOf);
+  // 旧 CSV / 手动导入的行没有 source_ref:沿用原 sameTradeKey,与任何已有记录比较(旧行为不变)。
   const existingKeys = new Set(existing.map(sameTradeKey));
+  // 带 source_ref 的交割单行:主键比 source_ref;只有已有记录没有 source_ref 时才用旧键兜底,
+  // 不会把两条 source_ref 不同、但同日同价同量的合法分笔成交误判为重复。
+  const existingRefs = new Set(existing.map((t) => t.source_ref).filter((r): r is string => !!r));
+  const legacyExistingKeys = new Set(existing.filter((t) => !t.source_ref).map(sameTradeKey));
   const trades = rows.map(importTrade);
-  const seen = new Map<string, number>();
+  const seenRefs = new Map<string, number>();
+  const seenKeys = new Map<string, number>();
   const out: ImportPreviewRow[] = rows.map((rec, i) => {
     const t = trades[i]!;
     const key = sameTradeKey(t);
-    const first = seen.get(key);
-    if (first === undefined) seen.set(key, i);
+    const ref = t.source_ref ?? "";
+    const firstKey = seenKeys.get(key);
+    if (firstKey === undefined) seenKeys.set(key, i);
+    if (!ref) {
+      return {
+        problem: rowProblem(ctx, rec, t),
+        duplicate: existingKeys.has(key) ? "existing" : firstKey !== undefined ? "table" : null,
+        duplicate_of: existingKeys.has(key) || firstKey === undefined ? null : firstKey,
+        skip_reason: null,
+      };
+    }
+    const firstRef = seenRefs.get(ref);
+    if (firstRef === undefined) seenRefs.set(ref, i);
+    const isExisting = existingRefs.has(ref) || legacyExistingKeys.has(key);
     return {
       problem: rowProblem(ctx, rec, t),
-      duplicate: existingKeys.has(key) ? "existing" : first !== undefined ? "table" : null,
-      duplicate_of: existingKeys.has(key) || first === undefined ? null : first,
+      duplicate: isExisting ? "existing" : firstRef !== undefined ? "table" : null,
+      duplicate_of: isExisting || firstRef === undefined ? null : firstRef,
       skip_reason: null,
     };
   });

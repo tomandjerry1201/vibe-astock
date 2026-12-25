@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import "../src/finance/register_tasks.ts";
@@ -10,10 +10,13 @@ import type { LedgerRecord } from "../src/ledger.ts";
 import { currentSchedule } from "../src/notify.ts";
 import { ServiceError, ledgerUpsert, type ServiceContext } from "../src/service.ts";
 import { listViews } from "../src/views.ts";
-import { SNAPSHOT_SCHEMA, snapshotKey } from "../src/snapshot.ts";
+import { snapshotKey } from "../src/snapshot.ts";
 import {
   ANN_MAX_AGE_MS, calibration, dueCriteria, factsFromAnnouncements, judgedList, sinceDay, verdictDue, verdictLabel, verdictMessage, verdictReview, type VerdictItem,
 } from "../src/finance/verdicts.ts";
+import { cleanupDataRoot, resetStorage, seedSnapshot } from "./helpers/storage.ts";
+
+after(() => resetStorage());
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const TODAY = "2026-10-08";
@@ -24,7 +27,7 @@ const ann = (period: string, title: string) => ({ field: "announcement_title", v
 function withRoot(fn: (ctx: ServiceContext) => Promise<void>) {
   return async () => {
     const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), "vra-verdict-"));
-    try { await fn({ repoRoot: REPO, dataRoot, python: "false", node: process.execPath }); } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
+    try { await fn({ repoRoot: REPO, dataRoot, python: "false", node: process.execPath }); } finally { cleanupDataRoot(dataRoot); }
   };
 }
 
@@ -152,8 +155,7 @@ function annSnapshot(ctx: ServiceContext, symbol: string, ageMs: number, evidenc
   const key = snapshotKey("fetch_announcements", symbol, {});
   const at = new Date(Date.now() - ageMs).toISOString();
   const payload = { envelope: { status: "ok", evidence }, exit_code: 0, out_dir: "", duration_ms: 1, stderr_tail: "", cached: false, fetched_at: at };
-  fs.mkdirSync(path.join(ctx.dataRoot, "snapshots"), { recursive: true });
-  fs.writeFileSync(path.join(ctx.dataRoot, "snapshots", `${key}.json`), JSON.stringify({ schema: SNAPSHOT_SCHEMA, key, endpoint: "fetch_announcements", symbol, fetched_at: at, payload }));
+  seedSnapshot(ctx.dataRoot, { key, endpoint: "fetch_announcements", symbol, fetched_at: at, payload });
   return at;
 }
 

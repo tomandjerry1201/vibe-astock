@@ -61,10 +61,11 @@ test("预览:每类找到 / 要导入 / 以前导过 / 跳过(带原因);对不�
     const quiet = textOf(r.html(VaImportPreviewView, { p: { ...p, warnings: [], not_imported: [] } }));
     assert.doesNotMatch(quiet, /对不上|不导入/, "没有就不显示标题");
 
-    const res = { ...p, backup: "backups/旧版导入备份-2026-10-10-2105", written: { trade: 9, shortline_review: 3 }, failed: [{ what: "盘中快照 2026-10-09 09:25", why: "新版这个时点刚好已经有快照了,没覆盖" }] };
+    const res = { ...p, backup: "ledger/旧版导入备份-2026-10-10-2105", written: { trade: 9, shortline_review: 3 }, failed: [{ what: "盘中快照 2026-10-09 09:25", why: "新版这个时点刚好已经有快照了,没覆盖" }] };
     const rt = textOf(r.html(VaImportResultView, { r: res }));
     assert.match(rt, /导入了:交易流水 9 条、AI 复盘 3 条。/);
-    assert.match(rt, /备份在数据目录下的 backups\/旧版导入备份-2026-10-10-2105 ,里面的说明写了怎么恢复/);
+    assert.match(rt, /导入前的数据已在本机数据库留备份（备份标识：\s*ledger\/旧版导入备份-2026-10-10-2105\s*），需要回退时可按该备份标识从数据库导出恢复/);
+    assert.doesNotMatch(rt, /数据目录|原样文件|README|恢复说明/);
     assert.match(rt, /这些没写成\(再导一次会补上,已写的不会重复\): · 盘中快照 2026-10-09 09:25:新版这个时点刚好已经有快照了,没覆盖/);
     const none = textOf(r.html(VaImportResultView, { r: { ...res, backup: null, written: {}, failed: [] } }));
     assert.equal(none, "这次没有写进任何东西。");
@@ -81,6 +82,7 @@ test("预览:每类找到 / 要导入 / 以前导过 / 跳过(带原因);对不�
     assert.match(masked, /导入的 600000 2026-09-01 那笔算不了/);
     const failed = textOf(r.html(VaImportResultView, { r: { ...res, failed: [{ what: "600000 2026-09-01", why }] }, hide: true }));
     assert.ok(!failed.includes("300 股"), failed);
+    assert.match(failed, /备份标识：\s*ledger\/旧版导入备份-2026-10-10-2105\s*/, "备份标识不是金额/股数，隐私模式下照常显示");
   });
 });
 
@@ -96,6 +98,7 @@ test("卡片:首屏有说明和目录输入框;目录没填不能预览;放在�
   });
   const card = src("components/VaImportCard.tsx");
   assert.doesNotMatch(card, /ai\/pageContext["']|\buseAiPage\s*\(/, "个人交易数据不进 AI");
+  assert.doesNotMatch(card, /原样文件备份|备份在数据目录|说明写了怎么恢复|先备份涉及的台账文件/, "备份不再是磁盘目录/README 语义");
   assert.match(card, /backend\.vaImportRun\(preview\.dir\)/, "导入的就是预览过的那个目录(后端解析后的真实路径)");
   assert.match(card, /onChange=\{\(e\) => \{ setDir\(e\.target\.value\); setPreview\(null\); setResult\(null\); \}\}/, "改了目录就作废旧预览,不会拿旧预览导新目录");
   assert.match(card, /导入这 \{preview\.total\} 项/);

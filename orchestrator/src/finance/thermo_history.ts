@@ -22,11 +22,13 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 
 import type { RunConfig, Scenario } from "../config.ts";
+import { openDb, tx } from "../db.ts";
 import type { Ledger, LedgerEntry } from "../fetchrun.ts";
-import { listFiles, nowIso, readJsonIfExists, sha256File, writeJson } from "../fsutil.ts";
+import { nowIso, readJsonIfExists, sha256File, writeJson } from "../fsutil.ts";
 import { shDate } from "../knowledge.ts";
 import { loadProductConfig } from "../productConfig.ts";
 import { endpointsById, loadRegistry, registryPath, type EndpointDef } from "../registry.ts";
@@ -101,6 +103,89 @@ export function thermoLedgerPath(cfg: Pick<RunConfig, "dataRoot">, endpoint: str
   return path.join(thermoDir(cfg), `${endpoint}.json`);
 }
 
+const ENDPOINT_ID_RE = /^[a-z0-9_]{1,80}$/;
+const DB_FILE_NAME = "data.sqlite3";
+
+function dataBase(dataRoot: string): string {
+  try { return fs.realpathSync(dataRoot); } catch { return path.resolve(dataRoot); }
+}
+function hasThermoDb(dataRoot: string): boolean {
+  try { fs.lstatSync(path.join(dataBase(dataRoot), DB_FILE_NAME)); return true; }
+  catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return false;
+    throw e;
+  }
+}
+/** 从标准逻辑路径 `<dataRoot>/knowledge/thermometers/<endpoint>.json` 反推数据根与端点(兼容旧调用方传文件路径) */
+export function parseThermoLedgerPath(file: string): { dataRoot: string; endpoint: string } | null {
+  const resolved = path.resolve(file);
+  const base = path.basename(resolved);
+  if (!base.endsWith(".json")) return null;
+  const endpoint = base.slice(0, -".json".length);
+  if (!ENDPOINT_ID_RE.test(endpoint)) return null;
+  const dir = path.dirname(resolved);
+  if (path.basename(dir) !== "thermometers") return null;
+  const knowledgeDir = path.dirname(dir);
+  if (path.basename(knowledgeDir) !== "knowledge") return null;
+  return { dataRoot: path.dirname(knowledgeDir), endpoint };
+}
+
+function observationFromRow(row: Record<string, unknown>): ThermoObservation | null {
+  return validateObservation({
+    run_id: row.run_id,
+    run_date: row.run_date,
+    as_of: row.as_of,
+    fetched_at: row.fetched_at,
+    record_key: row.record_key,
+    field: row.field,
+    value: row.value,
+    unit: row.unit,
+    period: row.period,
+    source: row.source,
+    raw_ref: row.raw_ref === null || row.raw_ref === undefined ? null : row.raw_ref,
+  });
+}
+
+function readEndpointFromDb(dataRoot: string, endpoint: string): ThermoReadResult {
+  if (!hasThermoDb(dataRoot)) return { obs: [], dropped: 0, unreadable: false, exists: false };
+  let db: DatabaseSync;
+  try { db = openDb(dataRoot); } catch { return { obs: [], dropped: 0, unreadable: true, exists: true }; }
+  try {
+    const count = Number((db.prepare("SELECT COUNT(*) AS n FROM thermo_observations WHERE endpoint = ?").get(endpoint) as { n?: unknown } | undefined)?.n ?? 0);
+    if (!count) return { obs: [], dropped: 0, unreadable: false, exists: false };
+    if (count > THERMO_MAX_PARSE_OBS) return { obs: [], dropped: 0, unreadable: true, exists: true };
+    const rows = db.prepare(
+      "SELECT run_id, run_date, as_of, fetched_at, record_key, field, value, unit, period, source, raw_ref " +
+        "FROM thermo_observations WHERE endpoint = ? ORDER BY as_of ASC, fetched_at ASC, record_key ASC, field ASC, run_id ASC",
+    ).all(endpoint) as Array<Record<string, unknown>>;
+    const obs: ThermoObservation[] = [];
+    let dropped = 0;
+    for (const row of rows) {
+      const o = observationFromRow(row);
+      if (o) obs.push(o); else dropped += 1;
+    }
+    return { obs, dropped, unreadable: false, exists: true };
+  } catch {
+    return { obs: [], dropped: 0, unreadable: true, exists: true };
+  }
+}
+
+function readLegacyThermoFile(file: string): ThermoReadResult {
+  if (!fs.existsSync(file)) return { obs: [], dropped: 0, unreadable: false, exists: false };
+  let parsed: unknown;
+  try {
+    if (!fs.lstatSync(file).isFile() || fs.statSync(file).size > THERMO_MAX_FILE_BYTES) return { obs: [], dropped: 0, unreadable: true, exists: true };
+    parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch { return { obs: [], dropped: 0, unreadable: true, exists: true }; }
+  const p = parsed as Partial<ThermoLedgerFile> | null;
+  if (!p || typeof p !== "object" || Array.isArray(p) || p.schema_version !== THERMO_SCHEMA_VERSION || !Array.isArray(p.observations) || p.observations.length > THERMO_MAX_PARSE_OBS) return { obs: [], dropped: 0, unreadable: true, exists: true };
+  const obs: ThermoObservation[] = [];
+  let dropped = 0;
+  for (const o of p.observations) { const v = validateObservation(o); if (v) obs.push(v); else dropped++; }
+  return { obs, dropped, unreadable: false, exists: true };
+}
+
 /** 端点声明了 history_fields(非空字符串数组)才做历史序列;注册表加载时已校验格式 */
 export function historyFieldsOf(def: Pick<EndpointDef, "history_fields"> | undefined): string[] {
   const hf = def?.history_fields;
@@ -123,18 +208,14 @@ export function validateObservation(o: unknown): ThermoObservation | null {
 }
 
 export function readThermoLedger(file: string): ThermoReadResult {
-  if (!fs.existsSync(file)) return { obs: [], dropped: 0, unreadable: false, exists: false };
-  let parsed: unknown;
-  try {
-    if (!fs.lstatSync(file).isFile() || fs.statSync(file).size > THERMO_MAX_FILE_BYTES) return { obs: [], dropped: 0, unreadable: true, exists: true };
-    parsed = JSON.parse(fs.readFileSync(file, "utf8"));
-  } catch { return { obs: [], dropped: 0, unreadable: true, exists: true }; }
-  const p = parsed as Partial<ThermoLedgerFile> | null;
-  if (!p || typeof p !== "object" || Array.isArray(p) || p.schema_version !== THERMO_SCHEMA_VERSION || !Array.isArray(p.observations) || p.observations.length > THERMO_MAX_PARSE_OBS) return { obs: [], dropped: 0, unreadable: true, exists: true };
-  const obs: ThermoObservation[] = [];
-  let dropped = 0;
-  for (const o of p.observations) { const v = validateObservation(o); if (v) obs.push(v); else dropped++; }
-  return { obs, dropped, unreadable: false, exists: true };
+  // 标准路径:主库 thermo_observations 为真源;主库还没建立时只读兼容旧 JSON(不写文件)
+  const std = parseThermoLedgerPath(file);
+  if (std) {
+    const r = readEndpointFromDb(std.dataRoot, std.endpoint);
+    if (hasThermoDb(std.dataRoot) || r.exists) return r;
+    return readLegacyThermoFile(file);
+  }
+  return readLegacyThermoFile(file);
 }
 
 /** 从一份真实信封抽观测:只取 history_fields 白名单内、值为有限数的证据 */
@@ -165,66 +246,49 @@ export function mergeObservations(existing: ThermoObservation[], incoming: Therm
 
 export interface AppendResult { endpoints: string[]; appended: number; skipped: { endpoint: string; reason: string }[]; corrupt_moved: string[] }
 
-/** 端点级跨进程文件锁。
- *  拿锁 = `mkdir <file>.lock` 原子;锁目录内写 owner 令牌(pid-随机)。占用则短等重试,超过 waitMs 抛错(调用方记事件,不静默)。
- *  陈旧判定(Codex thermo-r3:不能仅凭 mtime 抢活锁):① owner 缺失且目录超 120 s(写 owner 前崩溃)② owner pid 已不存在 ③ 目录超 1 小时硬上限(兜底 pid 复用——归档本身毫秒级,活锁不可能持有 1 小时;Codex thermo-r4)。
- *  回收动作(Codex thermo-r4 ABA:两个进程同判陈旧、后者会把前者刚建的新锁 rename 掉)→ 用第二把 `.reclaim` 锁串行化:拿到 reclaim 锁后**重读**主锁 owner 再判一次,
- *  仍陈旧才 rename 到唯一名字并删除;主锁的增删只在 reclaim 锁内或正常释放时发生,所以"读到的 owner"与"被 rename 的目录"是同一个。reclaim 锁本身只持有毫秒级,超 60 s 视为遗留直接删。
- *  释放前核对 owner 令牌,不是自己的锁绝不删。残余风险(已知、接受):两个进程在 60 s 内先后崩在 reclaim 锁里的极端情况;更强的保证要靠内核 advisory lock,Node 核心没有。 */
+/**
+ * 兼容导出:原先的端点级文件锁已由主库 `leases` 行租约取代(不再创建 `.lock` 目录)；
+ * 归档写入本身靠 SQLite 事务串行化。保留此导出给旧调用方,语义是同一端点的短临界区。
+ */
 export const THERMO_LOCK_STALE_MS = 120_000;
 export const THERMO_LOCK_HARD_MAX_MS = 3_600_000;
 export const THERMO_RECLAIM_STALE_MS = 60_000;
 export function pidAlive(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; }  // EPERM = 存在但不是我们的进程,也算活着
 }
-function readOwner(ownerFile: string): string | null { try { return fs.readFileSync(ownerFile, "utf8"); } catch { return null; } }
-function lockStale(lock: string, ownerFile: string, now: number): boolean {
-  let age: number;
-  try { age = now - fs.statSync(lock).mtimeMs; } catch { return false; }
-  if (age > THERMO_LOCK_HARD_MAX_MS) return true;
-  const owner = readOwner(ownerFile);
-  if (owner === null) return age > THERMO_LOCK_STALE_MS;
-  const pid = Number(owner.split("-")[0]);
-  return Number.isInteger(pid) && pid > 0 && !pidAlive(pid);
-}
-/** 在 reclaim 锁内重判并回收主锁;返回是否做了回收。拿不到 reclaim 锁 = 别人正在回收,直接返回 false 让调用方重试 */
-function reclaimStaleLock(lock: string, ownerFile: string, token: string, now: () => number): boolean {
-  const reclaim = `${lock}.reclaim`;
-  try { fs.mkdirSync(reclaim); }
-  catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-    let age = 0; try { age = now() - fs.statSync(reclaim).mtimeMs; } catch { return false; }
-    if (age > THERMO_RECLAIM_STALE_MS) { try { fs.rmSync(reclaim, { recursive: true, force: true }); } catch { /* 别人先删 */ } }
-    return false;
-  }
-  try {
-    if (!lockStale(lock, ownerFile, now())) return false;  // 重读:拿到 reclaim 锁时主锁可能已换成别人的活锁
-    const aside = `${lock}.stale-${token}`;
-    try { fs.renameSync(lock, aside); } catch { return false; }
-    try { fs.rmSync(aside, { recursive: true, force: true }); } catch { /* 留残骸无害 */ }
-    return true;
-  } finally { try { fs.rmSync(reclaim, { recursive: true, force: true }); } catch { /* 忽略 */ } }
-}
 export function withThermoLock<T>(file: string, fn: () => T, opts: { waitMs?: number; now?: () => number } = {}): T {
-  const lock = `${file}.lock`;
-  const ownerFile = path.join(lock, "owner");
+  const std = parseThermoLedgerPath(file);
+  if (!std) return fn();
+  const lockName = `thermo:${std.endpoint}`;
   const token = `${process.pid}-${crypto.randomBytes(8).toString("hex")}`;
   const now = opts.now ?? Date.now;
-  const deadline = now() + (opts.waitMs ?? 5000);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const waitMs = opts.waitMs ?? 5000;
+  const deadline = now() + waitMs;
+  const acquire = (): boolean => {
+    const db = openDb(std.dataRoot);
+    return tx(db, () => {
+      const row = db.prepare("SELECT owner, expires_at FROM leases WHERE name = ?").get(lockName) as { owner?: unknown; expires_at?: unknown } | undefined;
+      if (row) {
+        const expiresAt = Date.parse(String(row.expires_at ?? ""));
+        if (Number.isFinite(expiresAt) && expiresAt > now()) return false;
+        db.prepare("DELETE FROM leases WHERE name = ? AND owner = ?").run(lockName, String(row.owner ?? ""));
+      }
+      db.prepare("INSERT INTO leases (name, owner, expires_at) VALUES (?, ?, ?)").run(lockName, token, new Date(now() + 60_000).toISOString());
+      return true;
+    });
+  };
   for (;;) {
-    try { fs.mkdirSync(lock); fs.writeFileSync(ownerFile, token); break; }
-    catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-      if (lockStale(lock, ownerFile, now()) && reclaimStaleLock(lock, ownerFile, token, now)) continue;  // 回收成功立刻重试 mkdir;别人在回收就按普通等待走(有 deadline,不忙等)
-      if (now() > deadline) throw new Error(`温度计序列被占用超过 ${opts.waitMs ?? 5000} ms:${lock}`);
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
-    }
+    if (acquire()) break;
+    if (now() > deadline) throw new Error(`温度计序列被占用超过 ${waitMs} ms:${file}`);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
   }
   try { return fn(); }
   finally {
-    // 只释放自己的锁:owner 令牌不符(锁已被陈旧回收、别人持有)就不动
-    if (readOwner(ownerFile) === token) { try { fs.rmSync(lock, { recursive: true, force: true }); } catch { /* 忽略 */ } }
+    // 只释放自己的租约:owner 不匹配绝不动
+    try {
+      const db = openDb(std.dataRoot);
+      tx(db, () => { db.prepare("DELETE FROM leases WHERE name = ? AND owner = ?").run(lockName, token); });
+    } catch { /* 忽略 */ }
   }
 }
 
@@ -255,23 +319,39 @@ export function appendThermoLedger(cfg: Pick<RunConfig, "dataRoot" | "runDir" | 
     if (!incoming.length) { res.skipped.push({ endpoint: script, reason: "白名单字段无数值证据" }); continue; }
     const file = thermoLedgerPath(cfg, script);
     try {
-      withThermoLock(file, () => {
-        const cur = readThermoLedger(file);
-        if (cur.unreadable) {
-          // 归档绝不覆盖读不懂的文件:移到旁路、出声、从空序列重建(丢数据比静默写坏更可接受,但要留原件)
-          const aside = `${file}.corrupt-${nowIso().replace(/[:.]/g, "-")}`;
-          fs.renameSync(file, aside);
-          res.corrupt_moved.push(aside);
-          log("thermo_history.ledger_corrupt_moved", { endpoint: script, moved_to: aside });
+      const db = openDb(cfg.dataRoot);
+      let appended = 0;
+      let droppedExisting = 0;
+      tx(db, () => {
+        const existingRows = db.prepare(
+          "SELECT run_id, run_date, as_of, fetched_at, record_key, field, value, unit, period, source, raw_ref FROM thermo_observations WHERE endpoint = ?",
+        ).all(script) as Array<Record<string, unknown>>;
+        if (existingRows.length > THERMO_MAX_PARSE_OBS) throw new Error(`序列观测条数 ${existingRows.length} 超过解析上限 ${THERMO_MAX_PARSE_OBS}`);
+        for (const row of existingRows) if (!observationFromRow(row)) droppedExisting += 1;
+        const insert = db.prepare(
+          "INSERT OR IGNORE INTO thermo_observations " +
+            "(endpoint, run_id, run_date, as_of, fetched_at, record_key, field, value, unit, period, source, raw_ref) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        );
+        for (const o of incoming) {
+          const v = validateObservation(o);
+          if (!v) continue;
+          const info = insert.run(script, v.run_id, v.run_date, v.as_of, v.fetched_at, v.record_key, v.field, v.value, v.unit, v.period, v.source, v.raw_ref);
+          appended += Number(info.changes);
         }
-        if (cur.dropped) log("thermo_history.ledger_invalid_dropped", { endpoint: script, dropped: cur.dropped });
-        const { merged, appended } = mergeObservations(cur.unreadable ? [] : cur.obs, incoming);
-        const payload: ThermoLedgerFile = { schema_version: THERMO_SCHEMA_VERSION, endpoint: script, observations: merged };
-        writeJson(file, payload);
-        res.endpoints.push(script);
-        res.appended += appended;
-        log("thermo_history.archived", { endpoint: script, file, appended, total: merged.length, skipped_duplicate: incoming.length - appended });
+        // 上限裁剪:只留按 (as_of, fetched_at) 最新的 THERMO_MAX_OBS 条(丢最旧)
+        db.prepare(
+          "DELETE FROM thermo_observations WHERE endpoint = ? AND rowid NOT IN (" +
+            "SELECT rowid FROM thermo_observations WHERE endpoint = ? " +
+            "ORDER BY as_of DESC, fetched_at DESC, record_key DESC, field DESC, run_id DESC LIMIT ?)",
+        ).run(script, script, THERMO_MAX_OBS);
       });
+      if (droppedExisting) log("thermo_history.ledger_invalid_dropped", { endpoint: script, dropped: droppedExisting });
+      const after = readEndpointFromDb(cfg.dataRoot, script);
+      const total = after.obs.length;
+      res.endpoints.push(script);
+      res.appended += appended;
+      log("thermo_history.archived", { endpoint: script, file, appended, total, skipped_duplicate: incoming.length - appended });
     } catch (e) {
       res.skipped.push({ endpoint: script, reason: `写序列失败:${e instanceof Error ? e.message : String(e)}` });
       log("thermo_history.archive_failed", { endpoint: script, error: e instanceof Error ? e.message : String(e) });
@@ -381,7 +461,7 @@ export function applyThermometerHistory(cfg: Pick<RunConfig, "dataRoot" | "runDi
       const r = readThermoLedger(file);
       obs = r.obs;
       ledgers[script] = { path: file, observations: r.obs.length, dropped: r.dropped, unreadable: r.unreadable };
-      if (r.unreadable) log("thermo_history.ledger_unreadable", { endpoint: script, file, hint: "序列文件损坏,本次按无历史处理;归档时会移到 .corrupt 旁路重建" });
+      if (r.unreadable) log("thermo_history.ledger_unreadable", { endpoint: script, file, hint: "序列数据不可读,本次按无历史处理;坏记录不会覆盖原库,请检查 data.sqlite3 的 thermo_observations" });
       if (r.dropped) log("thermo_history.ledger_invalid_dropped", { endpoint: script, dropped: r.dropped });
     }
     const allow = new Set(fields);
@@ -421,6 +501,10 @@ export function applyThermometerHistory(cfg: Pick<RunConfig, "dataRoot" | "runDi
 }
 
 export function readThermoHistoryFile(runDir: string): (EnvelopeLike & { extra: Record<string, unknown> & ThermoHistoryFile }) | null {
+  // 兼容:旧调用方可能直接传 history 信封文件路径;传运行目录时仍读 <runDir>/fetch/thermo_history.json
+  try {
+    if (runDir && fs.existsSync(runDir) && fs.lstatSync(runDir).isFile()) return readJsonIfExists(runDir);
+  } catch { /* 按运行目录处理 */ }
   return readJsonIfExists(path.join(runDir, THERMO_FILE_REL));
 }
 
@@ -455,13 +539,31 @@ export function backfillThermoLedger(cfg: Pick<RunConfig, "dataRoot" | "endpoint
   return { runs, appended, skipped };
 }
 
-/** 序列概览(CLI show 用) */
+/** 序列概览(CLI show 用);主库有数据时按表里的端点列出,主库未建时只读兼容旧目录文件名 */
 export function thermoLedgerOverview(cfg: Pick<RunConfig, "dataRoot">): { endpoint: string; file: string; observations: number; dropped: number; unreadable: boolean; first: string | null; last: string | null; keys: number }[] {
   const dir = thermoDir(cfg);
-  return listFiles(dir, ".json").filter((f) => !/\.corrupt-/.test(f)).map((f) => {
+  let endpoints: string[] = [];
+  if (hasThermoDb(cfg.dataRoot)) {
+    try {
+      const db = openDb(cfg.dataRoot);
+      const rows = db.prepare("SELECT DISTINCT endpoint FROM thermo_observations ORDER BY endpoint ASC").all() as Array<{ endpoint?: unknown }>;
+      endpoints = rows.map((r) => String(r.endpoint ?? "")).filter((e) => ENDPOINT_ID_RE.test(e));
+    } catch { /* 库不可读时下面按旧逻辑文件名兜底 */ }
+  }
+  if (!endpoints.length && fs.existsSync(dir)) {
+    try {
+      endpoints = fs.readdirSync(dir)
+        .filter((f) => f.endsWith(".json") && !/\.corrupt-/.test(f))
+        .map((f) => f.slice(0, -".json".length))
+        .filter((e) => ENDPOINT_ID_RE.test(e))
+        .sort();
+    } catch { endpoints = []; }
+  }
+  return endpoints.map((endpoint) => {
+    const f = path.join(dir, `${endpoint}.json`);
     const r = readThermoLedger(f);
     const keys = new Set(r.obs.map((o) => `${o.record_key}|${o.field}`));
-    return { endpoint: path.basename(f, ".json"), file: f, observations: r.obs.length, dropped: r.dropped, unreadable: r.unreadable, first: r.obs[0]?.as_of ?? null, last: r.obs[r.obs.length - 1]?.as_of ?? null, keys: keys.size };
+    return { endpoint, file: f, observations: r.obs.length, dropped: r.dropped, unreadable: r.unreadable, first: r.obs[0]?.as_of ?? null, last: r.obs[r.obs.length - 1]?.as_of ?? null, keys: keys.size };
   });
 }
 

@@ -3,6 +3,26 @@
 格式遵循 Keep a Changelog，并采用语义化版本。v1.1.3 及更早的条目保留旧版原文。
 底座（Vibe Research）此前的变化见 [Vibe Research 的 CHANGELOG](https://github.com/simonlin1212/Vibe-Research/blob/main/CHANGELOG.md)。
 
+## [2.3.0] - 2026-12-25
+
+新增本地历史数据底座、世纪证券交割单导入和应用数据层的 SQLite 存储；研究、短线页面用法保持兼容，旧数据首次启动自动迁移并先备份。
+
+### 新增
+
+- **本地历史数据底座**：新增只读归档、校验、派生与体检脚本（`scripts/history/`）。v2 历史数据包按原样归档到 `.local/history/`（4 个 DB，`quick_check=ok`，zip MD5/SHA-256 与清单核对一致）；派生库覆盖 480 个交易日、约 3.1 万条涨停/炸板/结算池记录，缺失字段留空并标 `partial`，来源标 `archive-derived`，不编造 0。ETF/LOF 历史日线通过已登记腾讯/同花顺端点补齐（20 个代码、18,800 行），不新增爬虫。
+- **历史日期接入短线与交易日志**：超出实时源保留期的日期优先读本地历史库，实时源失败时兜底历史库并标明来源；历史交易日窗口改用本地 `trading_days`；龙虎榜历史日期按原口径映射。不写、不覆盖实时快照，响应结构不变。
+- **世纪证券交割单导入**：持仓页新增导入入口，本地解析 GB18030 合并交割单，支持买卖、盘后定价卖、红利入账与红利税并入/待处理，校验六项费用与清算金额；预览按 `source_ref` 幂等去重，默认不重复勾选；新增可选交易字段 `broker` / `source_ref` / `fee_detail`。ETF/LOF 计入持仓但不进交易日志统计；回购、银证转账、利息等现金类流水仅列出跳过原因，不进入台账（独立现金台账未实现）。股东代码只读后丢弃，交易数据仍只留本机、不进 AI/MCP。
+- **应用数据层 SQLite**：主库默认 `.local/data.sqlite3`（`node:sqlite`，WAL、`quick_check`、0600/0700、事务/BUSY 重试、符号链接拒绝）；台账、审计链、快照、提醒、温度计、盘中快照、自选提醒、报告库、知识索引、更新检查、本地 Agent 路径及 P3 辅助数据迁移到 SQLite，旧 `withLock` 文件锁与运行期旧 JSON 写路径清理。备份改为 `ledger_backups` 表，接口保留原备份标识并通过 `scripts/export-ledger-backup.ts` 按标识导出。
+- **迁移与回滚工具**：`scripts/migrate-to-sqlite.ts` 支持 `--dry-run`、`--data-root`、`--skip-export`；首次启动有旧 JSON 且无主库时自动备份到 `legacy-json/<时间戳>/` 后迁移，`VRA_MIGRATE_ON_START=0` 可关闭；`scripts/export-sqlite-to-json.ts` 可导出回滚。失败保留旧文件、不创建正式库；迁移幂等。
+- **前端备份文案适配**：导入/恢复提示改为本机数据库备份标识语义，新增 `BackupNotice`；接口字段与类型未变。
+
+### 测试
+
+- 后端全套 1553 项：1544 通过、8 跳过、1 项既有环境基线失败（系统 python3 缺 pandas）；`npm run typecheck` 通过。前端 440 项：438 通过、2 项既有基线失败（`notify_inbox` 文案断言）；`npm run build` 通过。Python 1867 项通过，mypy 1 项既有错误。
+- 真实合并交割单在临时数据根完成端到端验证：1,167 行解析出 938 条可导入记录，费用不符 0，持仓 4 个代码，重复预览全部识别为既有记录；交易日志 766 条进入统计、172 条非 A 股排除，入场环境 144 天/288 行无缺口。仅输出聚合结果，未将个人交易数据写入仓库。
+- 真实 `.local` 经 `node scripts/migrate-to-sqlite.ts` 手动迁移成功：台账 1 条、快照 109 条、审计链 1 条（链正常），`quick_check=ok`，旧文件备份完整。
+- 公开前扫描：工作树、当前 HEAD 与完整 Git 历史密钥扫描通过；`data/` 未被修改或跟踪。
+
 ## [2.2.0] - 2026-12-14
 
 接入 a-stock-data v3.11.1 和 global-stock-data v2.4.0 的新数据源（与 Vibe Research v2.3.0 同一批），修研究用日 K 主源失效，北交所可以看 K 线图，自选股粘贴更好认，Windows 后台不再弹黑窗口。短线功能和页面用法没有变化。

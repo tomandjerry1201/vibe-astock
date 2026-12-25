@@ -9,6 +9,7 @@ import zlib from "node:zlib";
 
 import { judge, matrixOptionsFromArgs, runMatrix, scrubWith, solidPng, suggestDirect, type MatrixCase, type TurnSummary } from "../src/finance/provider_matrix.ts";
 import { parseArgs } from "../src/run.ts";
+import { cleanupDataRoot, testDb } from "./helpers/storage.ts";
 
 
 import "../src/finance/register.ts";   // 测试文件也是入口:插件要先注册
@@ -163,14 +164,26 @@ test("runMatrix 对假端点:工具往返、原样回填历史、schema 请求�
     assert.equal(r.suggestion.supported, false, "核心项没跑全,不能建议 supported");
     assert.equal(r.suggestion.structured_output, "server_schema");
     assert.ok(r.dir.startsWith(path.join(dataRoot, "provider-matrix", "matrix-fixture")));
-    for (const f of ["results.json", "summary.md"]) {
+    assert.equal(fs.existsSync(path.join(r.dir, "results.json")), false, "结果 JSON 已迁入 provider_matrix_runs 表");
+    for (const f of ["summary.md"]) {
       const text = fs.readFileSync(path.join(r.dir, f), "utf8");
       assert.ok(!text.includes(FAKE_KEY), `${f} 不得含密钥`);
     }
     assert.match(fs.readFileSync(path.join(r.dir, "summary.md"), "utf8"), /图片输入 \| error/);
+    const rows = testDb(dataRoot).prepare("SELECT profile, stamp, results FROM provider_matrix_runs ORDER BY id").all() as Array<Record<string, unknown>>;
+    assert.equal(rows.length, 1, "同一轮增量写入应汇总为一行");
+    assert.equal(rows[0]!.profile, "matrix-fixture");
+    assert.equal(rows[0]!.stamp, path.basename(r.dir));
+    const stored = JSON.parse(String(rows[0]!.results)) as { provider?: string; tally?: Record<string, number>; suggestion?: { supported?: boolean }; cases?: Array<{ no: number; verdict: string }> };
+    assert.equal(stored.provider, "matrix-fixture");
+    assert.deepEqual(stored.cases?.map((c) => [c.no, c.verdict]), [[1, "pass"], [2, "pass"], [8, "pass"], [10, "error"]]);
+    assert.equal(stored.suggestion?.supported, false);
+    assert.deepEqual(stored.tally, { pass: 3, error: 1 });
+    assert.ok(!JSON.stringify(rows).includes(FAKE_KEY), "结果表不得含密钥");
+    assert.ok(!JSON.stringify(stored).includes(FAKE_KEY));
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    fs.rmSync(dataRoot, { recursive: true, force: true });
+    cleanupDataRoot(dataRoot);
   }
 });
 
@@ -183,7 +196,8 @@ test("runMatrix:key 只从模板声明的环境变量读,缺了直接报错、�
     }));
     await assert.rejects(runMatrix({ provider: "matrix-fixture", repoRoot: REPO, env: { VRA_DATA_ROOT: dataRoot } }), /缺少环境变量 MATRIX_FIXTURE_KEY/);
     await assert.rejects(runMatrix({ provider: "matrix-fixture", repoRoot: REPO, baseURL: "http://api.example.com/v1", env: { VRA_DATA_ROOT: dataRoot, MATRIX_FIXTURE_KEY: "k" } }), /HTTPS/);
-  } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
+    assert.deepEqual(fs.readdirSync(dataRoot), ["providers"], "失败不建结果目录、不写数据库");
+  } finally { cleanupDataRoot(dataRoot); }
 });
 
 test("矩阵命令行:带了参数却没给值、测试编号无效、超时不是正数,一律在建目录、发请求之前报错", async () => {

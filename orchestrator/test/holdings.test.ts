@@ -2,16 +2,19 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import "../src/finance/register_tasks.ts";
-import type { LedgerRecord } from "../src/ledger.ts";
+import { getLedgerBackup, listLedgerBackups, type LedgerRecord } from "../src/ledger.ts";
 import { ServiceError, ledgerList, ledgerUpsert, type ServiceContext } from "../src/service.ts";
 import { eventCalendar } from "../src/finance/events.ts";
 import { heldFromLedger, replayTrades, tradeOf, type CostMethod, type Trade } from "../src/finance/holdings.ts";
 import { convertOne, holdingsAct, holdingsPerf, holdingsView, legacyAct } from "../src/finance/holdings_view.ts";
 import { createApiServer } from "../src/api.ts";
+import { cleanupDataRoot, resetStorage, seedLedger, updateLedgerRecord } from "./helpers/storage.ts";
+
+after(() => resetStorage());
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 let n = 0;
@@ -209,7 +212,7 @@ test("台账:交易流水种类已注册;日期 / 类型必填,数量、比例�
       assert.throws(() => ledgerUpsert(ctx, { kind: "trade", record }), (e: unknown) => e instanceof ServiceError, JSON.stringify(record));
     }
     assert.equal(ledgerList(ctx, "trade").trade!.length, 1);
-  } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
+  } finally { cleanupDataRoot(dataRoot); }
 });
 
 test("事件日历:持有按流水重放算,卖光的只算自选;没迁的旧持有记录照样算持有", async () => {
@@ -223,19 +226,18 @@ test("事件日历:持有按流水重放算,卖光的只算自选;没迁的旧�
     ledgerUpsert(ctx, { kind: "position", record: { symbol: "601318", name: "中国平安", shares: 10, cost: 50 } });
     const r = await eventCalendar(ctx, { days: "30" }, new AbortController().signal, new Date("2026-10-08T09:00:00Z"));
     assert.deepEqual(r.symbols.map((s) => [s.symbol, s.name, s.origin]), [["300308", "中际旭创", ["持有"]], ["601318", "中国平安", ["持有"]], ["000858", "五粮液", ["自选"]]]);
-  } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
+  } finally { cleanupDataRoot(dataRoot); }
 });
 
 function withRoot(fn: (ctx: ServiceContext) => Promise<void>) {
   return async () => {
     const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), "vra-hold-"));
-    try { await fn({ repoRoot: REPO, dataRoot, python: "false", node: process.execPath }); } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
+    try { await fn({ repoRoot: REPO, dataRoot, python: "false", node: process.execPath }); } finally { cleanupDataRoot(dataRoot); }
   };
 }
 const NOW = new Date("2026-10-09T06:00:00Z"); // 新加坡 14:00
 const sig = new AbortController().signal;
-const ledgerFile = (ctx: ServiceContext, f: string) => path.join(ctx.dataRoot, "ledger", f);
-const backups = (ctx: ServiceContext) => fs.readdirSync(path.join(ctx.dataRoot, "ledger")).filter((f) => f.startsWith("持仓迁移备份")).sort();
+const backups = (ctx: ServiceContext) => listLedgerBackups(ctx.dataRoot, "ledger/持仓迁移备份").map((b) => b.id).sort();
 
 test("迁移:旧持有记录转成期初持仓流水;先备份原样文件;数量为 0、同代码已有流水的不动;再跑一次什么都不写", withRoot(async (ctx) => {
   const a = ledgerUpsert(ctx, { kind: "position", record: { symbol: "600519", name: "贵州茅台", account: "华泰", shares: 100, cost: 1500.5, opened_at: "2024-05-01", note: "长线" } });
@@ -243,8 +245,8 @@ test("迁移:旧持有记录转成期初持仓流水;先备份原样文件;数�
   const c = ledgerUpsert(ctx, { kind: "position", record: { symbol: "000333", shares: 0, cost: 50 } });
   const d = ledgerUpsert(ctx, { kind: "position", record: { symbol: "000858", name: "五粮液", shares: 300, cost: 120 } });
   ledgerUpsert(ctx, { kind: "trade", record: { symbol: "000858", type: "buy", date: "2025-03-03", shares: 100, price: 130 } });
-  const posBefore = fs.readFileSync(ledgerFile(ctx, "position.json"));
-  const tradeBefore = fs.readFileSync(ledgerFile(ctx, "trade.json"));
+  const posBefore = ledgerList(ctx, "position").position ?? [];
+  const tradeBefore = ledgerList(ctx, "trade").trade ?? [];
 
   const before = await holdingsView(ctx, {}, sig, NOW);
   assert.equal(before.migration_pending, 2);
@@ -252,11 +254,11 @@ test("迁移:旧持有记录转成期初持仓流水;先备份原样文件;数�
 
   const { result, view } = await legacyAct(ctx, { action: "migrate" }, sig, NOW);
   assert.equal(result.backup, "ledger/持仓迁移备份-2026-10-09");
-  const dir = path.join(ctx.dataRoot, result.backup!);
-  assert.deepEqual(fs.readdirSync(dir).sort(), ["README.md", "position.json", "trade.json"]);
-  assert.ok(fs.readFileSync(path.join(dir, "position.json")).equals(posBefore), "备份是迁移前的原样字节");
-  assert.ok(fs.readFileSync(path.join(dir, "trade.json")).equals(tradeBefore));
-  assert.match(fs.readFileSync(path.join(dir, "README.md"), "utf8"), /恢复:先退出 Vibe AStock/);
+  const bk = getLedgerBackup(ctx.dataRoot, result.backup!)!;
+  assert.deepEqual(Object.keys(bk.payload).sort(), ["position", "trade"]);
+  assert.deepEqual(bk.payload.position, posBefore, "备份是迁移前的持有记录快照");
+  assert.deepEqual(bk.payload.trade, tradeBefore, "备份是迁移前的流水快照");
+  assert.match(bk.reason, /持仓改成按交易流水计算/);
   assert.deepEqual(result.migrated.map((m) => [m.symbol, m.position_id]), [["600519", a.id], ["00700.HK", b.id]]);
   assert.deepEqual(result.failed, []);
 
@@ -357,8 +359,8 @@ test("冲突由用户选:按它补一笔期初持仓,或删掉;两次都先备�
   assert.deepEqual(ledgerList(ctx, "position").position ?? [], []);
   assert.deepEqual(discarded.view.legacy, []);
   // 第二份备份里是删除前的旧记录
-  const kept = JSON.parse(fs.readFileSync(path.join(ctx.dataRoot, discarded.result.backup!, "position.json"), "utf8")) as { records: LedgerRecord[] };
-  assert.deepEqual(kept.records.map((r) => r.id), [c.id]);
+  const kept = getLedgerBackup(ctx.dataRoot, discarded.result.backup!)!;
+  assert.deepEqual(kept.payload.position!.map((r) => r.id), [c.id]);
 }));
 
 test("持仓视图:成本法可选、写错报参数错误;动作写错报错;手改坏的流水说原因、不参与计算", withRoot(async (ctx) => {
@@ -374,10 +376,8 @@ test("持仓视图:成本法可选、写错报参数错误;动作写错报错;�
   await assert.rejects(holdingsView(ctx, { method: "lifo" }, sig, NOW), (e: unknown) => e instanceof ServiceError && e.code === "bad_request");
   await assert.rejects(holdingsAct(ctx, { action: "wipe" }, sig, NOW), (e: unknown) => e instanceof ServiceError && e.code === "bad_request");
 
-  const file = ledgerFile(ctx, "trade.json");
-  const doc = JSON.parse(fs.readFileSync(file, "utf8")) as { records: Record<string, unknown>[] };
-  doc.records[1]!.symbol = "hk00700";
-  fs.writeFileSync(file, JSON.stringify(doc));
+  const tradeIds = ledgerList(ctx, "trade").trade!.map((t) => t.id);
+  updateLedgerRecord(ctx.dataRoot, "trade", tradeIds[1]!, (r) => { r.symbol = "hk00700"; });
   const v = await holdingsView(ctx, {}, sig, NOW);
   assert.deepEqual(v.issues.map((i) => [i.symbol, /字段不合台账规则/.test(i.why)]), [["hk00700", true]]);
   // 坏的那笔被排除:买 100 卖 100 正好卖光,进清仓清单(30 − 10)× 100
@@ -393,10 +393,8 @@ test("收益率:服务端读台账流水交给收益率工具;手改坏的流水
   ledgerUpsert(ctx, { kind: "trade", record: { symbol: "600519", name: "贵州茅台", type: "buy", date: "2025-01-02", shares: 100, price: 10, fee: 5, note: "备注不送" } });
   ledgerUpsert(ctx, { kind: "trade", record: { symbol: "00700.HK", type: "split", date: "2025-02-02", ratio: 5 } });
   ledgerUpsert(ctx, { kind: "trade", record: { symbol: "AAPL", type: "dividend", date: "2025-03-02", amount: 3 } });
-  const file = ledgerFile(ctx, "trade.json");
-  const doc = JSON.parse(fs.readFileSync(file, "utf8")) as { records: Record<string, unknown>[] };
-  doc.records[2]!.amount = "3";   // 手改坏
-  fs.writeFileSync(file, JSON.stringify(doc));
+  const perfTradeIds = ledgerList(ctx, "trade").trade!.map((t) => t.id);
+  updateLedgerRecord(ctx.dataRoot, "trade", perfTradeIds[2]!, (r) => { r.amount = "3"; });   // 手改坏
   const out = await holdingsPerf({ ...ctx, python: fake }, {}, sig);
   assert.deepEqual(out, { ok: true, result: { groups: [] } });
   assert.equal(fs.readFileSync(`${seen}.args`, "utf8").trim(), "-m backtest.portfolio_perf");
@@ -407,12 +405,12 @@ test("收益率:服务端读台账流水交给收益率工具;手改坏的流水
   assert.deepEqual([sent.trades[0]!.shares, sent.trades[0]!.fee, sent.trades[0]!.amount, sent.trades[1]!.ratio], [100, 5, null, 5]);
 }));
 
-const importBackups = (ctx: ServiceContext) => fs.readdirSync(path.join(ctx.dataRoot, "ledger")).filter((f) => f.startsWith("持仓导入备份")).sort();
+const importBackups = (ctx: ServiceContext) => listLedgerBackups(ctx.dataRoot, "ledger/持仓导入备份").map((b) => b.id).sort();
 type Preview = { problem: string | null; duplicate: string | null; duplicate_of: number | null; skip_reason: string | null }[];
 
 test("导入预览:逐行说数据对不对、和已记的是否一样、表格里重复、写进去以后会不会算不了;只看不写", withRoot(async (ctx) => {
   ledgerUpsert(ctx, { kind: "trade", record: { symbol: "600519", type: "buy", date: "2025-01-02", shares: 100, price: 10 } });
-  const before = fs.readFileSync(ledgerFile(ctx, "trade.json"));
+  const before = ledgerList(ctx, "trade").trade ?? [];
   const rows = [
     { symbol: "600519", type: "buy", date: "2025-01-02", shares: 100, price: 10, fee: 0 }, // 和已记的一样(没写费用 = 费用 0)
     { symbol: "000858", type: "buy", date: "2025-02-03", shares: 100, price: 130, fee: 5 },
@@ -437,7 +435,7 @@ test("导入预览:逐行说数据对不对、和已记的是否一样、表格�
   const re = (await holdingsAct(ctx, { action: "import_preview", rows, selected: [true, true, false, true, false, false, true, true] }, sig, NOW)) as { preview: Preview };
   assert.match(re.preview[3]!.skip_reason!, /超过当时持有的 100 股/);
   assert.equal(re.preview[7]!.skip_reason, null, "勾上重复那行 ⇒ 当时持有 150,够卖");
-  assert.ok(fs.readFileSync(ledgerFile(ctx, "trade.json")).equals(before), "预览不写盘");
+  assert.deepEqual(ledgerList(ctx, "trade").trade ?? [], before, "预览不写数据库");
   assert.deepEqual(importBackups(ctx), [], "预览不备份");
 }));
 
@@ -459,7 +457,7 @@ test("导入预览:已记的流水会因为这批新流水变成算不了的,单
 
 test("导入:先备份原样文件,再一次写进去;只收流水字段;同一天按表格顺序;写完视图跟着变", withRoot(async (ctx) => {
   ledgerUpsert(ctx, { kind: "trade", record: { symbol: "000858", type: "buy", date: "2025-02-03", shares: 100, price: 120 } });
-  const before = fs.readFileSync(ledgerFile(ctx, "trade.json"));
+  const before = ledgerList(ctx, "trade").trade ?? [];
   const rows = [
     { symbol: "000858", type: "buy", date: "2025-02-03", shares: 100, price: 130, fee: 5, note: "表格第一行", id: "trade-偷塞", created_at: "1999", migrated_from: "position-x", 多余: 1 },
     { symbol: "000858", type: "sell", date: "2025-02-03", shares: 150, price: 140 },
@@ -467,9 +465,10 @@ test("导入:先备份原样文件,再一次写进去;只收流水字段;同一�
   ];
   const out = (await holdingsAct(ctx, { action: "import", rows, method: "fifo" }, sig, NOW)) as { imported: { backup: string; imported: number; ids: string[] }; view: { method: string; holdings: { symbol: string; shares: number }[]; issues: unknown[] } };
   assert.equal(out.imported.backup, "ledger/持仓导入备份-2026-10-09");
-  const dir = path.join(ctx.dataRoot, out.imported.backup);
-  assert.ok(fs.readFileSync(path.join(dir, "trade.json")).equals(before), "备份是导入前的原样字节");
-  assert.match(fs.readFileSync(path.join(dir, "README.md"), "utf8"), /# 持仓导入备份[\s\S]*从表格导入 3 笔交易流水/);
+  const bk = getLedgerBackup(ctx.dataRoot, out.imported.backup)!;
+  assert.deepEqual(bk.payload.trade, before, "备份是导入前的流水快照");
+  assert.deepEqual(bk.payload.position, [], "导入前没有持有记录也记空数组");
+  assert.match(bk.reason, /从表格导入 3 笔交易流水/);
   assert.equal(out.imported.imported, 3);
   const saved = ledgerList(ctx, "trade").trade!.filter((t) => out.imported.ids.includes(t.id));
   assert.equal(saved.length, 3);
@@ -481,7 +480,7 @@ test("导入:先备份原样文件,再一次写进去;只收流水字段;同一�
 
 test("🔴 导入有一行不对就一条不写、也不留备份;空表、超过上限、不是数组都拒", withRoot(async (ctx) => {
   ledgerUpsert(ctx, { kind: "trade", record: { symbol: "600519", type: "buy", date: "2025-01-02", shares: 100, price: 10 } });
-  const before = fs.readFileSync(ledgerFile(ctx, "trade.json"));
+  const before = ledgerList(ctx, "trade").trade ?? [];
   const good = { symbol: "600519", type: "buy", date: "2025-02-03", shares: 1, price: 10 };
   const bad = (msg: RegExp) => (e: unknown) => e instanceof ServiceError && e.code === "bad_request" && msg.test(e.message);
   await assert.rejects(holdingsAct(ctx, { action: "import", rows: [good, { ...good, date: "2025-02-31" }, { ...good, type: "转入" }] }, sig, NOW),
@@ -492,7 +491,7 @@ test("🔴 导入有一行不对就一条不写、也不留备份;空表、超�
   await assert.rejects(holdingsAct(ctx, { action: "import", rows: "600519,buy" }, sig, NOW), bad(/没有要导入的流水/));
   await assert.rejects(holdingsAct(ctx, { action: "import", rows: Array.from({ length: 1001 }, () => good) }, sig, NOW), bad(/一次最多导入 1000 行,这次有 1001 行/));
   await assert.rejects(holdingsAct(ctx, { action: "import_preview", rows: [good, 5] }, sig, NOW), bad(/第 2 条不是一笔流水/));
-  assert.ok(fs.readFileSync(ledgerFile(ctx, "trade.json")).equals(before), "一字未动");
+  assert.deepEqual(ledgerList(ctx, "trade").trade ?? [], before, "一条未动");
   assert.deepEqual(importBackups(ctx), [], "没写就不备份");
   // 上限那一档本身能导
   const ok = (await holdingsAct(ctx, { action: "import", rows: Array.from({ length: 1000 }, () => good) }, sig, NOW)) as { imported: { imported: number } };
@@ -570,10 +569,7 @@ test("🔴 替换时旧记录被别处改了:原地改写的那笔期初写回�
 test("🔴 已转过期初、旧记录字段被手改坏:确认转换当场拒绝,原来那笔期初保留(审计 B3)", withRoot(async (ctx) => {
   const q = ledgerUpsert(ctx, { kind: "position", record: { symbol: "000001", shares: 100, cost: 10 } });
   const opening = ledgerUpsert(ctx, { kind: "trade", record: { symbol: "000001", type: "opening", date: "2026-10-09", shares: 100, price: 10, migrated_from: q.id } });
-  const file = ledgerFile(ctx, "position.json");
-  const doc = JSON.parse(fs.readFileSync(file, "utf8")) as { records: Record<string, unknown>[] };
-  Object.assign(doc.records[0]!, { shares: 120, opened_at: "2025-02-31" });
-  fs.writeFileSync(file, JSON.stringify(doc));
+  updateLedgerRecord(ctx.dataRoot, "position", q.id, (r) => { Object.assign(r, { shares: 120, opened_at: "2025-02-31" }); });
   await assert.rejects(legacyAct(ctx, { action: "adopt", id: q.id }, sig, NOW), /字段不合台账规则/);
   assert.deepEqual(ledgerList(ctx, "trade").trade!.map((t) => t.id), [opening.id]);
   assert.equal(backups(ctx).length, 0, "拒绝的动作不备份");
@@ -584,14 +580,10 @@ test("🔴 替换时新那笔写不进去:原来那笔期初不能先被删掉(�
   const opening = ledgerUpsert(ctx, { kind: "trade", record: { symbol: "000001", type: "opening", date: "2026-10-09", shares: 100, price: 10, migrated_from: q.id } });
   // 手改过的台账:旧记录 id 超过流水 migrated_from 的 80 字上限 ⇒ 新流水一定写不进去(字段本身都合规)
   const longId = `position-${"x".repeat(90)}`;
-  for (const f of ["position.json", "trade.json"]) {
-    const p = ledgerFile(ctx, f);
-    fs.writeFileSync(p, fs.readFileSync(p, "utf8").split(q.id).join(longId));
-  }
-  const pf = ledgerFile(ctx, "position.json");
-  const doc = JSON.parse(fs.readFileSync(pf, "utf8")) as { records: Record<string, unknown>[] };
-  doc.records[0]!.shares = 120;
-  fs.writeFileSync(pf, JSON.stringify(doc));
+  const renameIds = (rs: LedgerRecord[]) => rs.map((r) => JSON.parse(JSON.stringify(r).split(q.id).join(longId)) as LedgerRecord);
+  seedLedger(ctx.dataRoot, "position", renameIds(ledgerList(ctx, "position").position!), { clear: true });
+  seedLedger(ctx.dataRoot, "trade", renameIds(ledgerList(ctx, "trade").trade!), { clear: true });
+  updateLedgerRecord(ctx.dataRoot, "position", longId, (r) => { r.shares = 120; });
   const r = await legacyAct(ctx, { action: "adopt", id: longId }, sig, NOW);
   assert.equal(r.result.migrated.length, 0);
   assert.match(r.result.failed[0]?.why ?? "", /写入流水失败/);

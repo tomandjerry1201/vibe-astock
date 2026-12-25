@@ -20,9 +20,10 @@ import {
   probeClaude as realProbeClaude, probeCodeBuddy as realProbeCodeBuddy, probeCodex as realProbeCodex, runLocalAgent as realRunLocalAgent,
   terminateActiveLocalAgentProcesses, tomlString, workBuddyCliCandidates,
   localAgentInput, localSubscriptionEnv,
-  AGENT_PATHS_FILE, codeBuddyLocationCandidates, codeBuddyNativeCandidates, codeBuddyPathFlags, executableCandidates, loadSavedAgentPaths, resolveCodeBuddyLocation, saveCodeBuddyLocation,
+  AGENT_PATHS_FILE, AGENT_PATHS_KEY, codeBuddyLocationCandidates, codeBuddyNativeCandidates, codeBuddyPathFlags, executableCandidates, loadSavedAgentPaths, resolveCodeBuddyLocation, saveCodeBuddyLocation,
   codeBuddyProbeFailure, isWorkBuddyBundledCli, locateCodeBuddy, resetWorkBuddyDiscoveryForTest, workBuddyBundledCandidates, workBuddyRootsFromDiscovery,
 } from "../src/local_agent_runtime.ts";
+import { cleanupDataRoot, execSqlUnchecked, seedKv, testDb } from "./helpers/storage.ts";
 
 // Fixture switches use a private sidecar, not the production child environment.
 // A strict allowlist must not gain a FAKE_* bypass just to keep tests passing.
@@ -694,16 +695,21 @@ test("手动指定位置:按真实目录解析,引号 / ~ / .app 都认,找不�
   assert.equal(code(install), "agent_path_no_cli", "没有执行权限的不算");
 });
 
-test("手动指定位置:保存后各入口都按它找;清除回到自动检测;环境变量优先;不收数据目录里的程序;坏文件不拖垮启动", async (t) => {
+test("手动指定位置:保存后各入口都按它找;清除回到自动检测;环境变量优先;不收数据目录里的程序;坏记录不拖垮启动", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "vra-wb-save-"));
   const dataRoot = path.join(root, "data");
   const file = path.join(dataRoot, AGENT_PATHS_FILE);
   const other = fakeCodeBuddy();
   t.after(() => {
     loadSavedAgentPaths(path.join(root, "absent"));
+    cleanupDataRoot(dataRoot);
     fs.rmSync(root, { recursive: true, force: true });
     fs.rmSync(other.dir, { recursive: true, force: true });
   });
+  const savedBin = (): string | null => {
+    const row = testDb(dataRoot).prepare("SELECT value FROM kv WHERE key = ?").get(AGENT_PATHS_KEY) as { value: string } | undefined;
+    return row ? (JSON.parse(row.value) as { codebuddy_bin?: string }).codebuddy_bin ?? null : null;
+  };
   const binDir = path.join(root, "WorkBuddy", "resources", "app.asar.unpacked", "cli", "bin");
   fs.mkdirSync(binDir, { recursive: true });
   const { bin } = fakeCodeBuddy(binDir);
@@ -713,8 +719,9 @@ test("手动指定位置:保存后各入口都按它找;清除回到自动检测
   assert.equal(status.status, "ready");
   assert.equal(status.custom_path, true);
   assert.ok(!JSON.stringify(status).includes(root), "状态里不回传路径");
-  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).codebuddy_bin, bin);
-  if (process.platform !== "win32") assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assert.equal(savedBin(), bin);
+  assert.equal(fs.existsSync(file), false, "不再落 local-agents.json");
+  if (process.platform !== "win32") assert.equal(fs.statSync(path.join(dataRoot, "data.sqlite3")).mode & 0o777, 0o600, "主库 0600");
   assert.equal(findExecutable("codebuddy", env), bin);
   assert.equal(executableCandidates("codebuddy", env)[0], bin, "保存的位置排在 PATH 与自动检测前面");
 
@@ -736,7 +743,7 @@ test("手动指定位置:保存后各入口都按它找;清除回到自动检测
   fakeNodeExecutable(planted, "codebuddy", "process.exit(0)");
   await assert.rejects(saveCodeBuddyLocation(dataRoot, path.join(dataRoot, "uploads", "WorkBuddy"), env),
     (e: unknown) => e instanceof LocalAgentError && e.code === "bad_agent_path");
-  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).codebuddy_bin, bin, "拒绝时不动已保存的位置");
+  assert.equal(savedBin(), bin, "拒绝时不动已保存的位置");
   if (process.platform !== "win32") {
     // 绕一道符号链接也不行:按真实路径判断
     fs.symlinkSync(path.join(dataRoot, "uploads", "WorkBuddy"), path.join(root, "innocent"));
@@ -752,35 +759,40 @@ test("手动指定位置:保存后各入口都按它找;清除回到自动检测
   const stub = async () => { probed += 1; return status; };
   await saveCodeBuddyLocation(dataRoot, "  ", env, stub);
   assert.equal(probed, 1);
+  assert.equal(savedBin(), null);
   assert.equal(fs.existsSync(file), false);
   assert.notEqual(findExecutable("codebuddy", env), bin);
   await saveCodeBuddyLocation(dataRoot, null, env, stub);
   assert.equal(probed, 2, "没有保存过也能清除");
 
-  // 坏文件 / 不合格内容 / 已失效的位置:当没设,回到自动检测,不抛错
+  // 坏记录 / 不合格内容 / 已失效的位置:当没设,回到自动检测,不抛错
   fs.mkdirSync(dataRoot, { recursive: true });
   const autoOnly = executableCandidates("codebuddy", env);
-  for (const content of ["{not json", "null", JSON.stringify({ codebuddy_bin: 42 }), JSON.stringify({ codebuddy_bin: "codebuddy" }),
-    JSON.stringify({ codebuddy_bin: `${bin}\n` })]) {
-    fs.writeFileSync(file, content);
+  testDb(dataRoot);
+  execSqlUnchecked(dataRoot, "INSERT INTO kv (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    [AGENT_PATHS_KEY, "{not json", new Date().toISOString()]);
+  loadSavedAgentPaths(dataRoot);
+  assert.deepEqual(executableCandidates("codebuddy", env), autoOnly, "{not json:坏记录按自动检测");
+  for (const content of [{ codebuddy_bin: 42 }, { codebuddy_bin: "codebuddy" }, { codebuddy_bin: `${bin}\n` }]) {
+    seedKv(dataRoot, AGENT_PATHS_KEY, content);
     loadSavedAgentPaths(dataRoot);
-    assert.deepEqual(executableCandidates("codebuddy", env), autoOnly, `${content}:相对路径会按当前目录去找,不能当真`);
+    assert.deepEqual(executableCandidates("codebuddy", env), autoOnly, `${JSON.stringify(content)}:相对路径会按当前目录去找,不能当真`);
   }
-  fs.writeFileSync(file, JSON.stringify({ codebuddy_bin: path.join(root, "moved", "codebuddy") }));
+  seedKv(dataRoot, AGENT_PATHS_KEY, { codebuddy_bin: path.join(root, "moved", "codebuddy") });
   loadSavedAgentPaths(dataRoot);
   assert.notEqual(findExecutable("codebuddy", env), path.join(root, "moved", "codebuddy"), "WorkBuddy 搬走后照常自动检测");
 });
 
 test("#50 保存过的位置失效后(WorkBuddy 搬走 / 卸载)仍标记 saved_path,页面才能给出「恢复自动检测」;环境变量锁定时两项都是 false", (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "vra-wb-flags-"));
-  t.after(() => { loadSavedAgentPaths(path.join(root, "absent")); fs.rmSync(root, { recursive: true, force: true }); });
+  t.after(() => { loadSavedAgentPaths(path.join(root, "absent")); cleanupDataRoot(root); fs.rmSync(root, { recursive: true, force: true }); });
   const env = { ...PLATFORM_ENV, PATH: "" };
   loadSavedAgentPaths(path.join(root, "absent"));
   assert.deepEqual(codeBuddyPathFlags(null, env), { custom_path: false, saved_path: false });
   assert.deepEqual(codeBuddyPathFlags(path.join(root, "x"), env), { custom_path: false, saved_path: false });
 
   const moved = path.join(root, "moved", "codebuddy");
-  fs.writeFileSync(path.join(root, AGENT_PATHS_FILE), JSON.stringify({ codebuddy_bin: moved }));
+  seedKv(root, AGENT_PATHS_KEY, { codebuddy_bin: moved });
   loadSavedAgentPaths(root);
   assert.deepEqual(codeBuddyPathFlags(null, env), { custom_path: false, saved_path: true }, "找不到程序也要能清掉这条失效记录");
   assert.deepEqual(codeBuddyPathFlags(path.join(root, "auto", "codebuddy"), env), { custom_path: false, saved_path: true });
@@ -810,7 +822,7 @@ test("CodeBuddy 官方控制探针只返回版本与登录布尔，不泄露账�
 
 function codeBuddyFallbackFixture(t: TestContext) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "vra-wb-fallback-"));
-  t.after(() => { loadSavedAgentPaths(path.join(root, "absent")); fs.rmSync(root, { recursive: true, force: true }); });
+  t.after(() => { loadSavedAgentPaths(path.join(root, "absent")); cleanupDataRoot(root); fs.rmSync(root, { recursive: true, force: true }); });
   const standaloneDir = path.join(root, "standalone");
   const bundledDir = path.join(root, "WorkBuddy", "resources", "app.asar.unpacked", "cli", "bin");
   fs.mkdirSync(standaloneDir, { recursive: true });
@@ -938,7 +950,7 @@ test("#56 WorkBuddy 内置 CLI 只回账号编号、没有 token 时（新版加
   assert.equal(fs.existsSync(path.join(f.bundled.dir, "executed")), false, "借不到登录时不启动回答");
 
   // 设置页指定了内置版的位置：提示先点「恢复自动检测」。
-  fs.writeFileSync(path.join(f.root, AGENT_PATHS_FILE), JSON.stringify({ codebuddy_bin: f.bundled.bin }));
+  seedKv(f.root, AGENT_PATHS_KEY, { codebuddy_bin: f.bundled.bin });
   loadSavedAgentPaths(f.root);
   const saved = await realProbeCodeBuddy(f.env, candidates);
   assert.equal(saved.status, "not_authenticated");
@@ -1035,7 +1047,7 @@ test("#56 CODEBUDDY_BIN 或设置页指定未登录程序时，卡片与调用�
   const candidates = async () => { assert.fail("明确指定的位置不得触发回退"); };
   for (const source of ["env", "saved"]) {
     if (source === "saved") {
-      fs.writeFileSync(path.join(f.root, AGENT_PATHS_FILE), JSON.stringify({ codebuddy_bin: f.standalone.bin }));
+      seedKv(f.root, AGENT_PATHS_KEY, { codebuddy_bin: f.standalone.bin });
       loadSavedAgentPaths(f.root);
     }
     const env = source === "env" ? { ...f.env, CODEBUDDY_BIN: f.standalone.bin } : f.env;

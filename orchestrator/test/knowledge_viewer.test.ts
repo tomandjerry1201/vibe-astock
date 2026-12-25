@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import test from "node:test";
+import test, { after } from "node:test";
 
 import { packCriticalScripts, stageScripts, makeConfig } from "../src/config.ts";
 import { sha256File, writeJson } from "../src/fsutil.ts";
@@ -16,10 +16,25 @@ import { EventsLog } from "../src/agent_runner.ts";
 
 
 import "../src/finance/register.ts";   // 测试文件也是入口:插件要先注册
+import { cleanupDataRoot, resetStorage, testDb } from "./helpers/storage.ts";
 const TS = "2026-08-22T10:00:00+08:00";
 
+const tempRoots: string[] = [];
+function mktmp(prefix: string): string {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempRoots.push(d);
+  return d;
+}
+after(() => {
+  for (const d of tempRoots) {
+    cleanupDataRoot(path.join(d, ".local"));
+    cleanupDataRoot(d);
+  }
+  resetStorage();
+});
+
 function fakeRun(): { cfg: ReturnType<typeof makeConfig>; ledger: Record<string, unknown>; manifest: Manifest } {
-  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "vra-kv-"));
+  const repo = mktmp("vra-kv-");
   fs.mkdirSync(path.join(repo, ".local", "runs"), { recursive: true });
   const cfg = makeConfig({ symbol: "300308", market: "SZ", repoRoot: repo, runId: "kv1", python: "false" });
   for (const d of ["fetch", "raw", "calcs", "stages"]) fs.mkdirSync(path.join(cfg.runDir, d), { recursive: true });
@@ -68,8 +83,11 @@ test("knowledge:归档到 .local/knowledge(runs + latest + 索引),正文只含�
   assert.ok(txt.startsWith("---\nschema_version: 1\n") && txt.includes("as_of: 2026-08-22") && txt.includes("valid_days: 90") && txt.includes("name: 中际旭创"));
   assert.ok(txt.includes("## 4. 裁决点") && txt.includes("三季报单季环比转负") && txt.includes("## 6. 对上次档案的裁决") && txt.includes("fetch_kline:source_failed"));
   assert.ok(!txt.includes("建仓"), "归档不得含投资动作词");
-  const idx = JSON.parse(fs.readFileSync(path.join(cfg.dataRoot, "knowledge", "manifest.json"), "utf8"));
-  assert.equal(idx.companies["SZ:300308"].last_run_id, "kv1");
+  const idxRow = testDb(cfg.dataRoot).prepare(
+    "SELECT market, symbol, dir, as_of, status, last_run_id, last_run_status FROM knowledge_index WHERE market = ? AND symbol = ?",
+  ).get("SZ", "300308") as Record<string, unknown>;
+  assert.deepEqual([idxRow.dir, idxRow.as_of, idxRow.status, idxRow.last_run_id, idxRow.last_run_status], ["SZ_300308", "2026-08-22", "fresh", "kv1", "complete"]);
+  assert.equal(fs.existsSync(path.join(cfg.dataRoot, "knowledge", "manifest.json")), false, "不再写旧 manifest.json");
   // 召回:同日 fresh;91 天后 stale;改 status: refuted 后不召回;截断
   const k1 = recallKnowledge(cfg, { now });
   assert.ok(k1 && k1.status === "fresh" && k1.as_of === "2026-08-22" && k1.text.includes("裁决点") && !k1.text.startsWith("---"));
@@ -94,7 +112,7 @@ test("knowledge:归档正文命中合规 gate 的行被整行删除并记录", (
 
 test("提示词:召回的 cfg.knowledge 注入为知识层档案;scenario.knowledge 优先;无档案不注入;扩展数据规则只在 full 计划下出现", async () => {
   const { buildStagePrompt } = await import("../src/finance/stages.ts");
-  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "vra-kp-"));
+  const repo = mktmp("vra-kp-");
   fs.mkdirSync(path.join(repo, ".local", "runs"), { recursive: true });
   const REPO_REAL = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
   const base = { symbol: "300308", market: "SZ", repoRoot: REPO_REAL, python: "false" };
@@ -194,7 +212,7 @@ test("knowledge:召回截断按章节——插件标 tail 的章节保留,只截
   assert.ok(truncateBySection(["## A", "x".repeat(4000), "## B", "keep"].join("\n"), 1000, ["B"]).text.includes("keep"));
 });
 test("knowledge:档案 frontmatter 是不可信输入——valid_days 异常值不能把召回带崩", () => {
-  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "vra-vd-"));
+  const repo = mktmp("vra-vd-");
   const cfg = makeConfig({ symbol: "VD1", market: "SZ", repoRoot: repo, runId: "vd1", python: "false" });
   const dir = companyDir(cfg);
   fs.mkdirSync(dir, { recursive: true });
@@ -320,7 +338,7 @@ test("viewer / 附录:生成后必须过合规复验,且不再声称'不含任�
 });
 
 test("events 脱敏:主目录用户名 / 内网地址 / user:pass 都不许进事件流(全审 r3-P1-4)", () => {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), "vra-red-"));
+  const d = mktmp("vra-red-");
   const log = new EventsLog(path.join(d, "events.jsonl"), []);
   log.append({ type: "command", command: "cat /Users/alice/x", output_tail: "proxy http://10.0.0.8:3128",
     url: "https://user:pw@api.example.com/v1", host: "http://build-host.local:4000" });
@@ -380,35 +398,31 @@ test("viewer 净化的两个边界:占位键避开原有键;只受控字段才�
   assert.equal((nested.value as { status: string }).status, "ok", "受控形状的枚举值不该被动");
 });
 
-test("🔴 知识索引的读改写持锁:另一个进程正持锁改索引时,归档等它写完再读,两边的项都在(审计第三轮 A1)", async () => {
+test("🔴 知识索引写主库事务:另一个进程写入期间,归档等它提交后写入,两边项都在(审计第三轮 A1)", async () => {
   const { spawn } = await import("node:child_process");
   const { cfg, ledger, manifest } = fakeRun();
   const run = loadRun(cfg.runDir, ledger as never, { plan: stageScripts(), critical: packCriticalScripts(), endpoints: {} });
-  const idxPath = path.join(cfg.dataRoot, "knowledge", "manifest.json");
-  fs.mkdirSync(path.dirname(idxPath), { recursive: true });
-  const took = path.join(cfg.dataRoot, "child-took-lock");
-  // 子进程:拿到锁 → 读索引 → 停 600ms → 加一项写回(没持锁的归档会在这期间读到旧索引,然后被子进程整份覆盖)
+  const took = path.join(cfg.dataRoot, "child-took-tx");
+  // 子进程:开启写事务 → 写一项 → 停 600ms 再提交(没等它提交的归档会覆盖或撞锁)
   const code = `import fs from "node:fs";
-import { withLock } from ${JSON.stringify(new URL("../src/ledger.ts", import.meta.url).href)};
-const P = ${JSON.stringify(idxPath)};
-withLock(P, () => {
-  const idx = fs.existsSync(P) ? JSON.parse(fs.readFileSync(P, "utf8")) : { schema_version: 1, companies: {} };
+import { openDb, tx } from ${JSON.stringify(new URL("../src/db.ts", import.meta.url).href)};
+const db = openDb(${JSON.stringify(cfg.dataRoot)});
+tx(db, () => {
+  db.prepare("INSERT INTO knowledge_index (market, symbol, dir, as_of, status, last_run_id, last_run_status, updated_at) VALUES ('US', 'OTHER', 'US_OTHER', '2026-08-01', 'fresh', 'r-other', 'complete', '2026-08-01T00:00:00Z') ON CONFLICT(market, symbol) DO UPDATE SET dir = excluded.dir").run();
   fs.writeFileSync(${JSON.stringify(took)}, "1");
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 600);
-  idx.companies["US:OTHER"] = { dir: "US_OTHER" };
-  fs.writeFileSync(P, JSON.stringify(idx));
 });`;
   const child = spawn(process.execPath, ["--input-type=module", "-e", code], { stdio: "inherit" });
   const exited = new Promise<number | null>((resolve) => child.on("exit", resolve));
   const deadline = Date.now() + 15_000;
   while (!fs.existsSync(took)) {
-    if (Date.now() > deadline) { child.kill(); throw new Error("子进程没拿到锁"); }
+    if (Date.now() > deadline) { child.kill(); throw new Error("子进程没拿到事务"); }
     await new Promise((r) => setTimeout(r, 10));
   }
   archiveRun(cfg, run, manifest);
   assert.equal(await exited, 0);
-  const idx = JSON.parse(fs.readFileSync(idxPath, "utf8"));
-  assert.ok(idx.companies["US:OTHER"], "另一个进程加的那项还在");
-  assert.equal(idx.companies["SZ:300308"]?.last_run_id, "kv1", "这次归档的那项也在");
-  assert.equal(fs.existsSync(`${idxPath}.lock`), false, "锁用完放掉");
+  const rows = testDb(cfg.dataRoot).prepare("SELECT market, symbol, last_run_id FROM knowledge_index ORDER BY market, symbol").all() as Array<{ market: string; symbol: string; last_run_id: string }>;
+  assert.ok(rows.some((r) => r.market === "US" && r.symbol === "OTHER"), "另一个进程写的那项还在");
+  assert.ok(rows.some((r) => r.market === "SZ" && r.symbol === "300308" && r.last_run_id === "kv1"), "这次归档的那项也在");
+  assert.equal(fs.existsSync(path.join(cfg.dataRoot, "knowledge", "manifest.json")), false);
 });

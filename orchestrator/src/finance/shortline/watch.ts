@@ -8,12 +8,13 @@
  * - 规则(VA 同口径):3 分钟内涨跌 ≥ 1.5% 报急拉 / 急跌(至少攒够 1 分钟才判);碰到涨停价报封板,离开涨停价报开板;
  *   同一只同一类 5 分钟内不重复。只在连续竞价时段、且行情时间是今天(上午 ≥ 09:30、下午 ≥ 13:00)时判断;
  *   竞价和午休的报价不进比较基准(午休后重新攒)。
- * - 当天的异动追加写进 `<数据目录>/shortline/alerts/<日期>.jsonl`,后台重启后接着显示。
+ * - 当天的异动追加写进主库 `watch_alerts` 表(自增 id 保序),后台重启后接着显示。
  * - 只列客观读数,不排序打分、不给买卖倾向。
  */
 import fs from "node:fs";
 import path from "node:path";
 
+import { openDb, tx } from "../../db.ts";
 import type { LedgerRecord } from "../../ledger.ts";
 import { ServiceError, fetchEndpoint, ledgerSnapshot, type FetchResult, type ServiceContext } from "../../service.ts";
 import { heldFromLedger, replayTrades, tradeOf } from "../holdings.ts";
@@ -256,18 +257,33 @@ export function sourcesOf(l: Pick<Lists, "holdings" | "watch" | "ladder" | "turn
 
 // ---------------------------------------------------------------- 存取异动
 
+/** 历史逻辑路径(仅用于显示/兼容);真实存储是主库 `watch_alerts` 表 */
 export const alertsFile = (dataRoot: string, day: string) => path.join(dataRoot, ALERTS_DIR_REL, `${day}.jsonl`);
 const KINDS: AlertKind[] = ["急拉", "急跌", "封板", "开板"];
+const DB_FILE_NAME = "data.sqlite3";
 
-/** 当天的异动(新的在前)。坏行跳过 */
+function watchDbExists(dataRoot: string): boolean {
+  try {
+    const base = fs.existsSync(dataRoot) ? fs.realpathSync(dataRoot) : path.resolve(dataRoot);
+    fs.lstatSync(path.join(base, DB_FILE_NAME));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 当天的异动(新的在前)。坏行跳过(自增 id 保持追加顺序) */
 export function loadAlerts(dataRoot: string, day: string): Alert[] {
-  let text = "";
-  try { text = fs.readFileSync(alertsFile(dataRoot, day), "utf8"); } catch { return []; }
+  if (!watchDbExists(dataRoot)) return [];
+  let rows: Array<Record<string, unknown>>;
+  try {
+    const db = openDb(dataRoot);
+    rows = db.prepare("SELECT payload FROM watch_alerts WHERE day = ? ORDER BY id ASC").all(day) as Array<Record<string, unknown>>;
+  } catch { return []; }
   const out: Alert[] = [];
-  for (const line of text.split("\n")) {
-    if (!line.trim()) continue;
+  for (const row of rows) {
     try {
-      const a = JSON.parse(line) as Alert;
+      const a = JSON.parse(String(row.payload ?? "")) as Alert;
       if (typeof a.ts === "string" && A_SHARE.test(a.code) && KINDS.includes(a.kind) && typeof a.msg === "string" && Array.isArray(a.sources)) out.push(a);
     } catch { /* 坏行跳过 */ }
   }
@@ -277,8 +293,12 @@ export function loadAlerts(dataRoot: string, day: string): Alert[] {
 function appendAlerts(dataRoot: string, day: string, alerts: Alert[]): string | null {
   if (!alerts.length) return null;
   try {
-    fs.mkdirSync(path.dirname(alertsFile(dataRoot, day)), { recursive: true });
-    fs.appendFileSync(alertsFile(dataRoot, day), alerts.map((a) => JSON.stringify(a)).join("\n") + "\n", "utf8");
+    const payloads = alerts.map((a) => JSON.stringify(a));
+    const db = openDb(dataRoot);
+    tx(db, () => {
+      const stmt = db.prepare("INSERT INTO watch_alerts (day, payload) VALUES (?, ?)");
+      for (const payload of payloads) stmt.run(day, payload);
+    });
     return null;
   } catch {
     return "异动没存上(检查数据目录的权限或磁盘空间),页面上照常显示";

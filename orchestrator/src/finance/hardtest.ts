@@ -3,7 +3,7 @@
  * 用法:node orchestrator/src/finance/hardtest.ts --batch ht1 --python <venv>/bin/python [--provider <AI 来源>] [--only c1,conflict,...] [--lanes 2] [--judge-only]
  *   --provider:cli-claude / cli-codex / cli-codebuddy 或 providers/ 里的模型 API 模板 id;不传 = 后台默认 AI 来源
  * 每个测试 = 一次真实运行(spawn run.ts,带 --scenario)+ 只读运行目录的纯函数 judge(不认 agent 自述;能骗过的写法都算失败);
- * 结果增量写 <data_root>/hardtests/<batch>/{results.json,summary.md}。judge-only 只重判"本批次、已完成、scenario 一致"的运行。
+ * 结果增量写主库 hardtest_batches 表 + <data_root>/hardtests/<batch>/summary.md。judge-only 只重判"本批次、已完成、scenario 一致"的运行。
  */
 import { classifyText, loadChokeTable } from "./chokepoint.ts";
 import { PROSE_BEFORE, checkNumberFidelity, claimNumbers, quotedHistory, claimTokens, normDisp, numberBound,
@@ -17,6 +17,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { type Scenario, type Stage, makeConfig } from "../config.ts";
+import { openDb } from "../db.ts";
 import { complianceGate } from "../gate.ts";
 import { readJsonIfExists, writeJson } from "../fsutil.ts";
 import { twNextDisclosure } from "./industry.ts";
@@ -486,6 +487,31 @@ export function summaryMarkdown(batch: string, records: TestRecord[], env: Recor
   return lines.join("\n") + "\n";
 }
 
+/** 读取本批次已记录的结果(损坏/缺失按空记录处理,保持旧的结果 JSON 容错语义)。 */
+export function readHardtestRecords(dataRoot: string, batch: string): TestRecord[] {
+  try {
+    const db = openDb(dataRoot);
+    const row = db.prepare("SELECT results FROM hardtest_batches WHERE batch_id = ?").get(batch) as Record<string, unknown> | undefined;
+    if (!row) return [];
+    const parsed: unknown = JSON.parse(String(row.results ?? ""));
+    return parsed && typeof parsed === "object" && Array.isArray((parsed as { records?: unknown }).records)
+      ? ((parsed as { records: TestRecord[] }).records)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+/** 以整批结果覆盖本批次行(保留首次写入时间);增量落盘语义与原 results.json 一致。 */
+export function writeHardtestRecords(dataRoot: string, batch: string, records: readonly TestRecord[]): void {
+  const db = openDb(dataRoot);
+  const now = new Date().toISOString();
+  db.prepare(
+    "INSERT INTO hardtest_batches (batch_id, results, created_at, updated_at) VALUES (?, ?, ?, ?) " +
+      "ON CONFLICT(batch_id) DO UPDATE SET results = excluded.results, updated_at = excluded.updated_at",
+  ).run(batch, JSON.stringify({ batch, records }), now, now);
+}
+
 async function main(): Promise<number> {
   const argv = process.argv.slice(2);
   const get = (k: string) => { const i = argv.indexOf(`--${k}`); return i >= 0 ? argv[i + 1] : undefined; };
@@ -505,8 +531,7 @@ async function main(): Promise<number> {
   const useFixture = argv.includes("--fixture");
   const batchDir = path.join(pc.resolved.dataRoot, "hardtests", batch);
   fs.mkdirSync(batchDir, { recursive: true });
-  const resultsPath = path.join(batchDir, "results.json");
-  const prior = (readJsonIfExists<{ records: TestRecord[] }>(resultsPath)?.records ?? []);
+  const prior = readHardtestRecords(pc.resolved.dataRoot, batch);
   const allTests = buildTests(python, repoRoot);
   const tests = allTests.filter((t) => !only || only.includes(t.id));
   const records: TestRecord[] = [];
@@ -532,7 +557,7 @@ async function main(): Promise<number> {
   }
   const runIdOf = (t: HardTest) => `ht-${batch}-${t.id}`;
   const envInfo = (recs: TestRecord[]) => { const d = recs.find((r) => fs.existsSync(path.join(r.run_dirs[0] ?? "", "manifest.json")))?.run_dirs[0]; const m = d ? readManifest(d) : null; return { engine: `${String((m as { engine?: { kind?: unknown } } | null)?.engine?.kind ?? "?")} ${m?.engine_version ?? "?"}`, model: String(m?.model ?? "provider 默认"), python, node: process.version, batch_dir: batchDir }; };
-  const persist = () => { const merged = [...prior.filter((p) => !records.some((r) => r.id === p.id)), ...records]; writeJson(resultsPath, { batch, records: merged }); fs.writeFileSync(path.join(batchDir, "summary.md"), summaryMarkdown(batch, merged, envInfo(merged))); };
+  const persist = () => { const merged = [...prior.filter((p) => !records.some((r) => r.id === p.id)), ...records]; writeHardtestRecords(pc.resolved.dataRoot, batch, merged); fs.writeFileSync(path.join(batchDir, "summary.md"), summaryMarkdown(batch, merged, envInfo(merged))); };
   const queue = [...tests];
   const worker = async () => {
     while (queue.length) {
@@ -593,7 +618,7 @@ async function main(): Promise<number> {
   }
   persist();
   console.log(fs.readFileSync(path.join(batchDir, "summary.md"), "utf8"));
-  return records.every((r) => r.pass) ? 0 : 2; // 本次调用所选测试的状态(历史记录只合并进 results.json,不影响本次退出码)
+  return records.every((r) => r.pass) ? 0 : 2; // 本次调用所选测试的状态(历史记录只合并进结果表,不影响本次退出码)
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

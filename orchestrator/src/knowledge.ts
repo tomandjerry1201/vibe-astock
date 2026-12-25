@@ -1,5 +1,5 @@
 /**
- * 知识层(Phase 1 M2):运行结束自动归档到**用户数据区** `.local/knowledge/companies/<market>_<symbol>/`(runs/<run-id>.md + latest.md + 索引 manifest.json),
+ * 知识层(Phase 1 M2):运行结束自动归档到**用户数据区** `.local/knowledge/companies/<market>_<symbol>/`(runs/<run-id>.md + latest.md + 主库 knowledge_index 索引),
  * 下次运行默认召回 latest.md(按 as_of + valid_days 判 fresh / stale)注入提示词,由全阶段 knowledge_conflicts 裁决(机制与硬测试 knowledge 注入相同)。
  * 归档只从**已通过校验的阶段 JSON / manifest** 提取结构化字段(不抄报告自由文本),并过一遍合规 gate;产品仓库 knowledge/ 只留模板,用户结论永不进仓库。
  */
@@ -7,9 +7,9 @@ import fs from "node:fs";
 import path from "node:path";
 
 import type { RunConfig } from "./config.ts";
+import { openDb, tx } from "./db.ts";
 import { complianceGate } from "./gate.ts";
-import { atomicWrite, readJsonIfExists, writeJson } from "./fsutil.ts";
-import { withLock } from "./ledger.ts";
+import { atomicWrite } from "./fsutil.ts";
 import type { Manifest } from "./merge.ts";
 import type { RunView, StageOutput } from "./validator.ts";
 
@@ -332,14 +332,20 @@ export function archiveRun(cfg: RunConfig, run: RunView, manifest: Manifest, opt
   const runFile = path.join(dir, "runs", `${cfg.runId}.md`);
   const latestFile = path.join(dir, "latest.md");
   atomicWrite(runFile, `${frontmatter}\n${text}`);
-  atomicWrite(latestFile, `${frontmatter}\n${text}`);
-  const idxPath = path.join(knowledgeRoot(cfg), "manifest.json");
-  // 🔴 读-改-写全程持锁(取到锁之后再读):研究在独立进程里跑,两个主体同时归档时各自读到旧索引,
-  //    后写的整份覆盖先写的,先写的那一项就从索引里消失了,两边却都报归档成功(Codex 审计第三轮 A1)
-  withLock(idxPath, () => {
-    const idx = readJsonIfExists<KnowledgeIndex>(idxPath) ?? { schema_version: 1, description: "用户数据区知识层索引:key = market:symbol;value.dir 相对 knowledge/companies/;与产品仓库 knowledge/manifest.json 模板同构", companies: {} };
-    idx.companies[`${cfg.market || "XX"}:${cfg.symbol}`] = { dir: path.basename(dir), as_of: asOf, status: manifest.status === "stale" ? "stale" : "fresh", last_run_id: cfg.runId, last_run_status: manifest.status };
-    writeJson(idxPath, idx);
+  // 🔴 索引写主库 knowledge_index(按 (market, symbol) 主键 upsert,跨进程事务串行化):
+  //    两个进程同时归档不同公司互不覆盖;不再读写 knowledge/manifest.json(旧 manifest 迁移由迁移工具处理)
+  const market = cfg.market || "XX";
+  const archStatus = manifest.status === "stale" ? "stale" : "fresh";
+  const db = openDb(cfg.dataRoot);
+  tx(db, () => {
+    db.prepare(
+      "INSERT INTO knowledge_index (market, symbol, dir, as_of, status, last_run_id, last_run_status, updated_at) " +
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?) " +
+        "ON CONFLICT(market, symbol) DO UPDATE SET dir = excluded.dir, as_of = excluded.as_of, status = excluded.status, " +
+        "last_run_id = excluded.last_run_id, last_run_status = excluded.last_run_status, updated_at = excluded.updated_at",
+    ).run(market, cfg.symbol, path.basename(dir), asOf, archStatus, cfg.runId, manifest.status, new Date().toISOString());
   });
+  // latest.md 最后写:索引失败时不把新档案提前暴露成「最新」
+  atomicWrite(latestFile, `${frontmatter}\n${text}`);
   return { runFile, latestFile, gateRemoved };
 }

@@ -13,14 +13,14 @@
  * - 交易日判断两层:定时任务的当日开门判断(周末、节假日);每只行情的时间必须是今天(节假日里腾讯给的是节前收盘价,数字完全合理、看不出异样)。
  * - 只给市场层面的聚合;个股只列客观读数,不排序、不评分。
  *
- * 存储:`<数据目录>/shortline/intraday/<日期>/<HHMM>.json`,各时点的结果另记 `status.json`。
+ * 存储:主库 `<数据目录>/data.sqlite3` 的 `intraday_snapshots`(day, slot 主键,只建不覆盖)与 `intraday_status`(当天各时点状态)。
  * 不走台账:机器存的盘面数据,台账是用户自己记的东西(见开发计划「阶段 4 定下的做法」)。
  */
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 
-import { writeJson } from "../../fsutil.ts";
+import { openDb, tx } from "../../db.ts";
 import { localClock, type GateResult } from "../../notify.ts";
 import { ServiceError, fetchEndpoint, ledgerList, type FetchResult, type ServiceContext } from "../../service.ts";
 import { SCHEDULE_TZ, failedNote, pool, rowsOf, symbolOfQuoteKey } from "../schedule.ts";
@@ -204,33 +204,73 @@ export function ladderOf(env: unknown): { quote_date: string; sample_date: strin
 // ---------------------------------------------------------------- 存储
 
 export const dayDir = (dataRoot: string, day: string) => path.join(dataRoot, INTRADAY_DIR_REL, day);
-const slotFile = (dataRoot: string, day: string, slot: Slot) => path.join(dayDir(dataRoot, day), `${slot.replace(":", "")}.json`);
-const statusFile = (dataRoot: string, day: string) => path.join(dayDir(dataRoot, day), "status.json");
+
+const DB_FILE_NAME = "data.sqlite3";
+function dataBase(dataRoot: string): string {
+  try { return fs.realpathSync(dataRoot); } catch { return path.resolve(dataRoot); }
+}
+function hasIntradayDb(dataRoot: string): boolean {
+  try { fs.lstatSync(path.join(dataBase(dataRoot), DB_FILE_NAME)); return true; }
+  catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return false;
+    throw e;
+  }
+}
+
+/** 从标准逻辑路径 `<dataRoot>/shortline/intraday/<YYYY-MM-DD>/<HHMM>.json` 解析数据根、日期、时点 */
+export function parseIntradayPath(file: string): { dataRoot: string; day: string; slot: string } | null {
+  const resolved = path.resolve(file);
+  const m = /^(\d{2})(\d{2})\.json$/.exec(path.basename(resolved));
+  if (!m) return null;
+  const slot = `${m[1]}:${m[2]}`;
+  if (!HM_RE.test(slot)) return null;
+  const dayDirPath = path.dirname(resolved);
+  const day = path.basename(dayDirPath);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return null;
+  const intradayDir = path.dirname(dayDirPath);
+  if (path.basename(intradayDir) !== "intraday") return null;
+  const shortlineDir = path.dirname(intradayDir);
+  if (path.basename(shortlineDir) !== "shortline") return null;
+  return { dataRoot: path.dirname(shortlineDir), day, slot };
+}
+
+/** 这张快照是否已经存在(只看主库;库还没建 = 没有) */
+export function snapshotExists(dataRoot: string, day: string, slot: string): boolean {
+  if (!hasIntradayDb(dataRoot)) return false;
+  try {
+    const db = openDb(dataRoot);
+    return !!db.prepare("SELECT 1 AS ok FROM intraday_snapshots WHERE day = ? AND slot = ?").get(day, slot);
+  } catch {
+    return false;
+  }
+}
 
 /**
- * 只新建、不覆盖:先写临时文件,再硬链接成正式文件名(同名文件已在时链接失败)。返回 false = 已经有人存了这张。
+ * 只新建、不覆盖:主库 `intraday_snapshots` 主键 (day, slot) + `ON CONFLICT DO NOTHING`。返回 false = 已经有人存了这张。
  * 🔴 存档前查一次「有没有」不够:取数要好几秒,定时和手动(或两个页面)同时进来时都查到「没有」,
  *    后存完的会把先存的那张悄悄换掉(审计 2026-10-11 Codex 范围 2 第 5 条)。
  */
+export function writeSnapshot(dataRoot: string, day: string, slot: string, snapshot: unknown): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !HM_RE.test(slot)) throw new Error(`盘中快照日期或时点不合法:${day} ${slot}`);
+  const payload = JSON.stringify(snapshot);
+  if (payload === undefined) throw new Error("盘中快照内容无法序列化为 JSON");
+  const captured = snapshot && typeof snapshot === "object" ? (snapshot as { captured_at?: unknown }).captured_at : undefined;
+  const fetchedAt = typeof captured === "string" && captured ? captured : new Date().toISOString();
+  const db = openDb(dataRoot);
+  return tx(db, () => {
+    const info = db.prepare(
+      "INSERT INTO intraday_snapshots (day, slot, fetched_at, payload) VALUES (?, ?, ?, ?) ON CONFLICT(day, slot) DO NOTHING",
+    ).run(day, slot, fetchedAt, payload);
+    return Number(info.changes) > 0;
+  });
+}
+
+/** 兼容包装:接受旧逻辑文件路径 `shortline/intraday/<日期>/<HHMM>.json`,按标准路径解析后写入主库 */
 export function writeNewJson(file: string, obj: unknown): boolean {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}-${crypto.randomBytes(6).toString("hex")}.part`;
-  const fd = fs.openSync(tmp, "wx");
-  try {
-    fs.writeSync(fd, `${JSON.stringify(obj, null, 2)}\n`);
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-  try {
-    fs.linkSync(tmp, file);
-    return true;
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "EEXIST") return false;
-    throw e;
-  } finally {
-    fs.rmSync(tmp, { force: true });
-  }
+  const parsed = parseIntradayPath(file);
+  if (!parsed) throw new Error(`盘中快照路径不合法(应为 shortline/intraday/<YYYY-MM-DD>/<HHMM>.json):${file}`);
+  return writeSnapshot(parsed.dataRoot, parsed.day, parsed.slot, obj);
 }
 
 /** 同一个数据目录、同一天、同一个时点同时只取一次数:后来的等先来的结果 */
@@ -247,40 +287,74 @@ function captureOnce(ctx: ServiceContext, day: string, slot: Slot, signal: Abort
 export type SlotState = "saved" | "failed" | "skipped";
 export interface SlotStatus { state: SlotState; reason?: string; at: string; tries: number }
 
-export function readStatus(dataRoot: string, day: string): Partial<Record<Slot, SlotStatus>> {
-  try {
-    const raw = JSON.parse(fs.readFileSync(statusFile(dataRoot, day), "utf8")) as { slots?: unknown };
-    const out: Partial<Record<Slot, SlotStatus>> = {};
-    for (const [k, v] of Object.entries(raw.slots && typeof raw.slots === "object" ? raw.slots : {})) {
-      const s = v as Record<string, unknown>;
-      if (isSlot(k) && ["saved", "failed", "skipped"].includes(String(s.state)) && typeof s.at === "string" && typeof s.tries === "number") {
-        out[k] = { state: s.state as SlotState, at: s.at, tries: s.tries, ...(typeof s.reason === "string" ? { reason: s.reason } : {}) };
-      }
+function statusFromRaw(raw: unknown): Partial<Record<Slot, SlotStatus>> {
+  const out: Partial<Record<Slot, SlotStatus>> = {};
+  const obj = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as { slots?: unknown } : null;
+  for (const [k, v] of Object.entries(obj?.slots && typeof obj.slots === "object" ? obj.slots : {})) {
+    const s = v as Record<string, unknown>;
+    if (isSlot(k) && ["saved", "failed", "skipped"].includes(String(s.state)) && typeof s.at === "string" && typeof s.tries === "number") {
+      out[k] = { state: s.state as SlotState, at: s.at, tries: s.tries, ...(typeof s.reason === "string" ? { reason: s.reason } : {}) };
     }
-    return out;
+  }
+  return out;
+}
+
+function readStatusFromDb(db: DatabaseSync, day: string): Partial<Record<Slot, SlotStatus>> {
+  const row = db.prepare("SELECT status FROM intraday_status WHERE day = ?").get(day) as { status?: unknown } | undefined;
+  if (!row) return {};
+  try { return statusFromRaw(JSON.parse(String(row.status ?? ""))); } catch { return {}; }
+}
+
+export function readStatus(dataRoot: string, day: string): Partial<Record<Slot, SlotStatus>> {
+  if (!hasIntradayDb(dataRoot)) return {};
+  try {
+    const db = openDb(dataRoot);
+    return readStatusFromDb(db, day);
   } catch {
     return {};
   }
 }
 
 function writeStatus(dataRoot: string, day: string, slot: Slot, st: SlotStatus): void {
-  const all = readStatus(dataRoot, day);
-  all[slot] = st;
-  writeJson(statusFile(dataRoot, day), { slots: all });
+  const db = openDb(dataRoot);
+  tx(db, () => {
+    const all = readStatusFromDb(db, day);
+    all[slot] = st;
+    db.prepare(
+      "INSERT INTO intraday_status (day, status, updated_at) VALUES (?, ?, ?) " +
+        "ON CONFLICT(day) DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at",
+    ).run(day, JSON.stringify({ slots: all }), new Date().toISOString());
+  });
 }
 
 /** 当天留下的有效快照(按时点升序)。坏的、不在有效窗口里的原件保留,不纳入,写进 warnings */
 export function loadDay(dataRoot: string, day: string): { snapshots: Snapshot[]; warnings: string[] } {
   const snapshots: Snapshot[] = [];
   const warnings: string[] = [];
+  if (!hasIntradayDb(dataRoot)) return { snapshots, warnings };
+  let rows: Array<Record<string, unknown>>;
+  try {
+    const db = openDb(dataRoot);
+    rows = db.prepare("SELECT slot, payload FROM intraday_snapshots WHERE day = ?").all(day) as Array<Record<string, unknown>>;
+  } catch {
+    warnings.push("盘中快照读不出来,原件保留,没算进来");
+    return { snapshots, warnings };
+  }
+  const bySlot = new Map<string, string>();
+  for (const row of rows) bySlot.set(String(row.slot ?? ""), String(row.payload ?? ""));
   for (const slot of SLOTS) {
-    const f = slotFile(dataRoot, day, slot);
-    if (!fs.existsSync(f)) continue;
+    const raw = bySlot.get(slot);
+    if (raw === undefined) continue;
+    let parsed: unknown;
+    try { parsed = JSON.parse(raw); } catch {
+      warnings.push(`${slot} 的快照读不出来,原件保留,没算进来`);
+      continue;
+    }
     try {
-      const s = JSON.parse(fs.readFileSync(f, "utf8")) as Snapshot;
+      const s = parsed as Snapshot;
       const hm = typeof s.clock === "string" ? s.clock.slice(0, 5) : "";
       const capturedDay = typeof s.captured_at === "string" && Number.isFinite(Date.parse(s.captured_at)) ? localClock(new Date(s.captured_at), SCHEDULE_TZ).day : "";
-      if (s.schema !== SCHEMA || s.date !== day || s.slot !== slot || capturedDay !== day || !validWindow(slot, hm)
+      if (!s || typeof s !== "object" || s.schema !== SCHEMA || s.date !== day || s.slot !== slot || capturedDay !== day || !validWindow(slot, hm)
         || s.basis !== (slot === "09:25" ? "open" : "latest") || !s.cohort || typeof s.cohort.median !== "number" || !Array.isArray(s.gaps)) {
         warnings.push(`${slot} 的快照不是这个时点当场存的(或格式不对),原件保留,没算进来`);
         continue;
@@ -379,7 +453,7 @@ export async function captureSnapshot(ctx: ServiceContext, slot: Slot, signal: A
     basis, prev_date: ladder.sample_date, cohort, live, ...(liveReason ? { live_reason: liveReason } : {}), gaps,
   };
   try {
-    if (!writeNewJson(slotFile(ctx.dataRoot, day, slot), snapshot)) return { ok: false, reason: "这个时点已经有一张了(别的请求先存上),保留先存的那张", already: true };
+    if (!writeSnapshot(ctx.dataRoot, day, slot, snapshot)) return { ok: false, reason: "这个时点已经有一张了(别的请求先存上),保留先存的那张", already: true };
   } catch {
     return { ok: false, reason: "快照没存上(检查数据目录的权限或磁盘空间)" };
   }
@@ -394,7 +468,7 @@ export async function intradayBeat(
   const clock = deps.clock ?? (() => new Date());
   const { day, hm } = clockOf(clock());
   const slot = slotDue(hm);
-  if (!slot || fs.existsSync(slotFile(b.ctx.dataRoot, day, slot))) return;
+  if (!slot || snapshotExists(b.ctx.dataRoot, day, slot)) return;
   const prev = readStatus(b.ctx.dataRoot, day)[slot];
   if (prev && (prev.state !== "failed" || prev.tries >= MAX_TRIES)) return;
   const tries = (prev?.tries ?? 0) + 1;
@@ -433,6 +507,8 @@ export function isWeekend(day: string): boolean {
 
 const tradingCache = new Map<string, { day: string; at: number; value: boolean | null }>();
 export function resetIntradayCalendar(): void { tradingCache.clear(); }
+/** 测试用:清掉进程内的交易日缓存与在途抓取表 */
+export function resetIntradayForTests(): void { tradingCache.clear(); capturing.clear(); }
 
 /** 这一天开不开市:周末直接判;今天查日历(取到缓存 30 分钟,没取到 1 分钟后再查);过去的工作日不另查 → null(照「没存到」说) */
 async function tradingDayOf(ctx: ServiceContext, date: string, today: string, nowMs: number, fetch: Fetch, signal: AbortSignal): Promise<boolean | null> {
@@ -574,7 +650,7 @@ export async function shortlineIntradayAct(ctx: ServiceContext, body: Record<str
   const { day, hm } = clockOf(clock());
   const slot = slotDue(hm);
   if (!slot) throw new ServiceError("bad_request", `现在(${hm})不在任何快照时点的有效窗口里:${SLOTS.map((s) => `${s}–${windowEnd(s)}`).join("、")}`);
-  if (fs.existsSync(slotFile(ctx.dataRoot, day, slot))) return { slot, ok: true, already: true, reason: null };
+  if (snapshotExists(ctx.dataRoot, day, slot)) return { slot, ok: true, already: true, reason: null };
   const prev = readStatus(ctx.dataRoot, day)[slot];
   const c = captureOnce(ctx, day, slot, signal, deps);
   const r = await c.run;

@@ -3,20 +3,23 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import "../src/finance/register_tasks.ts";
-import type { LedgerRecord } from "../src/ledger.ts";
+import { getLedgerBackup, type LedgerRecord } from "../src/ledger.ts";
 import { ServiceError, ledgerList, ledgerRemove, ledgerUpsert, type ServiceContext } from "../src/service.ts";
 import { runViewAction } from "../src/views.ts";
 import { journalView } from "../src/finance/journal/view.ts";
 import { B_SHARE_UNSUPPORTED } from "../src/finance/holdings.ts";
 import { JOURNAL_ONLY_STOCKS } from "../src/finance/journal/episodes.ts";
-import { loadDay } from "../src/finance/shortline/intraday.ts";
+import { loadDay, writeSnapshot } from "../src/finance/shortline/intraday.ts";
 import { isLate, itemsByDate } from "../src/finance/shortline/verification.ts";
 import { shortlineReview } from "../src/finance/shortline/review.ts";
 import { htmlText, planImport, previewOf, resolveVaDir, runImport, snapshotOf, vaTime, type ImportPreview, type ImportResult } from "../src/finance/va_import.ts";
+import { cleanupDataRoot, resetStorage, testDb } from "./helpers/storage.ts";
+
+after(() => resetStorage());
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 /** 旧版数据样本:交易日志、费率、风险规矩、账户规模、模式卡、自设条件由旧版自己的代码生成;复盘、快照、深挖照旧版格式手写 */
@@ -31,7 +34,7 @@ function withRoot(fn: (ctx: ServiceContext, va: string) => Promise<void> | void)
     fs.cpSync(FIXTURE, va, { recursive: true });
     const dataRoot = path.join(tmp, "data");
     fs.mkdirSync(dataRoot);
-    try { await fn({ repoRoot: REPO, dataRoot, python: "false", node: process.execPath }, va); } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+    try { await fn({ repoRoot: REPO, dataRoot, python: "false", node: process.execPath }, va); } finally { cleanupDataRoot(dataRoot); fs.rmSync(tmp, { recursive: true, force: true }); }
   };
 }
 
@@ -99,8 +102,8 @@ test("预览:逐类列出能导的、已导过的、跳过的和原因;不写任
   assert.match(reasons(p, "deepdive")[0]!, /没有正文/);
   assert.deepEqual(p.not_imported.map((x) => [x.label, x.count]), [["方向命中评估", 1], ["每天的涨停池存档", 1], ["取数缓存", 1], ["被拒的复盘", 1]]);
   assert.ok(grp(p, "journal").notes.some((n) => /我的股票/.test(n)));
-  // 只读:新版数据目录里什么都没有,旧目录一个字节没变
-  assert.deepEqual(fs.readdirSync(ctx.dataRoot), []);
+  // 只读:新版数据目录里只有空库文件、没有任何业务数据,旧目录一个字节没变
+  assert.ok(fs.readdirSync(ctx.dataRoot).every((f) => f.startsWith("data.sqlite3")), `不应写出业务数据:${fs.readdirSync(ctx.dataRoot).join(", ")}`);
   assert.equal(hashTree(va), before);
   await assert.rejects(act(ctx, { action: "nope", dir: va }), (e: unknown) => e instanceof ServiceError && e.code === "bad_request");
 }));
@@ -113,14 +116,14 @@ test("导入:写进新版各处、先备份;交易日志按轮拆开、标注挂
   assert.deepEqual(r.written, { trade: 9, journal_tag: 6, journal_settings: 1, mode_card: 1, shortline_review: 3, verification: 3, note: 1, intraday: 2 });
   assert.equal(hashTree(va), before, "旧目录不能动");
 
-  // 备份:只备份导入前已经有的台账文件,README 说清怎么恢复
+  // 备份:导入涉及的每种 kind 都存一份快照(导入前没有的存空数组),原因说明写清
   assert.match(r.backup!, /^ledger\/旧版导入备份-\d{4}-\d{2}-\d{2}/);
-  const bdir = path.join(ctx.dataRoot, r.backup!);
-  assert.deepEqual(fs.readdirSync(bdir).sort(), ["README.md", "note.json"]);
-  const readme = fs.readFileSync(path.join(bdir, "README.md"), "utf8");
-  assert.match(readme, /导入前还没有:trade\.json/);
-  assert.match(readme, /新建了 2 个快照文件/);
-  assert.match(readme, /旧版的数据目录没有动过/);
+  const bk = getLedgerBackup(ctx.dataRoot, r.backup!)!;
+  assert.deepEqual(Object.keys(bk.payload).sort(), ["journal_settings", "journal_tag", "mode_card", "note", "shortline_review", "trade", "verification"]);
+  assert.deepEqual(bk.payload.note!.map((x) => x.title), ["已有的笔记"], "只备份导入前已经有的记录");
+  for (const k of Object.keys(bk.payload)) if (k !== "note") assert.deepEqual(bk.payload[k], [], `导入前没有 ${k} → 空数组`);
+  assert.match(bk.reason, /从旧版导入数据/);
+  assert.match(bk.reason, /新建了 2 个盘中快照文件/);
 
   // 交易:每笔成交一条流水,带来源;费用只有旧版填了实际费用的才带
   const trades = list(ctx, "trade");
@@ -288,9 +291,7 @@ test("中途断掉 / 删过:标注没写进去的再导会补上;成交只剩一
 test("不覆盖新版已有的:设置已存在不动;同一晚同一读数自己写过的不导;快照时点已有的跳过", withRoot(async (ctx, va) => {
   ledgerUpsert(ctx, { kind: "journal_settings", record: { commission_rate: 0.0001 } });
   ledgerUpsert(ctx, { kind: "verification", record: { date: "2026-09-07", metric: "highest_board", direction: "down" } });
-  const dest = path.join(ctx.dataRoot, "shortline", "intraday", "2026-09-08");
-  fs.mkdirSync(dest, { recursive: true });
-  fs.writeFileSync(path.join(dest, "0925.json"), "{}");
+  assert.equal(writeSnapshot(ctx.dataRoot, "2026-09-08", "09:25", {}), true);
   const p = previewOf(planImport(ctx, resolveVaDir(ctx, va), NOW));
   assert.equal(grp(p, "settings").add, 0);
   assert.match(reasons(p, "settings").join(), /已经有交易日志设置,没覆盖/);
@@ -298,12 +299,14 @@ test("不覆盖新版已有的:设置已存在不动;同一晚同一读数自己
   assert.match(reasons(p, "verification").join(), /已经有这个读数的条件,没覆盖/);
   assert.deepEqual([grp(p, "intraday").add, grp(p, "intraday").already], [1, 1]);
   const r = runImport(ctx, resolveVaDir(ctx, va), NOW);
-  assert.equal(fs.readFileSync(path.join(dest, "0925.json"), "utf8"), "{}");
+  const kept = testDb(ctx.dataRoot).prepare("SELECT payload FROM intraday_snapshots WHERE day = ? AND slot = ?").get("2026-09-08", "09:25") as { payload: string };
+  assert.equal(kept.payload, "{}", "已有快照不被覆盖");
   assert.equal(list(ctx, "journal_settings").length, 1);
   assert.equal(list(ctx, "journal_settings")[0]!.commission_rate, 0.0001);
   // 备份只备份这次要写的:条件写了 → 备份里有导入前的;设置没写 → 不备份
-  assert.ok(fs.existsSync(path.join(ctx.dataRoot, r.backup!, "verification.json")));
-  assert.ok(!fs.existsSync(path.join(ctx.dataRoot, r.backup!, "journal_settings.json")));
+  const bk = getLedgerBackup(ctx.dataRoot, r.backup!)!;
+  assert.equal(bk.payload.verification?.length, 1, "备份里有导入前已有的验证条件");
+  assert.equal("journal_settings" in bk.payload, false, "没写的种类不进备份");
 }));
 
 test("坏文件:读不出 / 符号链接 / 卖超 都跳过并说明,不影响其余", withRoot(async (ctx, va) => {
@@ -349,7 +352,13 @@ test("文件夹是符号链接 / 读不了:整组不读并说明(不只查最后
     assert.match(reasons(p, "journal").join(), /所在文件夹是符号链接/);
     assert.match(reasons(p, "settings").join(), /所在文件夹是符号链接/, "journal/fees.json 也不读");
     assert.ok(grp(p, "reviews").skipped.some((x) => x.what === "reviews/_versions/" && /符号链接/.test(x.why)), JSON.stringify(grp(p, "reviews").skipped));
-    assert.ok(grp(p, "intraday").skipped.some((x) => x.what === "intraday/" && /读不了\(EACCES\)/.test(x.why)), JSON.stringify(grp(p, "intraday").skipped));
+    const canBlockRead = process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0;
+    if (canBlockRead) {
+      assert.ok(grp(p, "intraday").skipped.some((x) => x.what === "intraday/" && /读不了\(EACCES\)/.test(x.why)), JSON.stringify(grp(p, "intraday").skipped));
+    } else {
+      // root / Windows 下 chmod 000 仍可读：整组照常读取，不因权限位崩溃
+      assert.equal(grp(p, "intraday").add, 2);
+    }
     assert.deepEqual([grp(p, "deepdive").add, grp(p, "deepdive").already], [2, 1], "两个版本各导一份;当前那份和第二版内容相同,算一份");
     runImport(ctx, resolveVaDir(ctx, va), NOW);
     const again = previewOf(planImport(ctx, resolveVaDir(ctx, va), NOW));

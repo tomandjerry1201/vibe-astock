@@ -10,7 +10,8 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { RUN_ID_RE } from "./config.ts";
-import { readJson, readJsonIfExists, writeJson } from "./fsutil.ts";
+import { openDb } from "./db.ts";
+import { readJson, readJsonIfExists } from "./fsutil.ts";
 import { parseArgs } from "./run.ts";
 import { repoRootFromHere, serviceContext, safePath } from "./service.ts";
 
@@ -159,10 +160,13 @@ export function runAlerts(opts: { symbol: string; market?: string; base?: string
   const dir = safePath(ctx, "alerts", `${mk || "XX"}_${opts.symbol}`);
   const file = safePath(ctx, "alerts", `${mk || "XX"}_${opts.symbol}`, `${next}.md`);
   if (opts.persist !== false) {
-    const jsonFile = safePath(ctx, "alerts", `${mk || "XX"}_${opts.symbol}`, `${next}.json`);
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(file, alertsMarkdown(opts.symbol, base, next, diffs));
-    writeJson(jsonFile, { symbol: opts.symbol, base, next, diffs });
+    const db = openDb(ctx.dataRoot);
+    db.prepare(
+      "INSERT INTO run_alert_diffs (symbol, base_run_id, next_run_id, diffs, created_at) VALUES (?, ?, ?, ?, ?) " +
+        "ON CONFLICT(symbol, base_run_id, next_run_id) DO UPDATE SET diffs = excluded.diffs, created_at = excluded.created_at",
+    ).run(opts.symbol, base, next, JSON.stringify(diffs), new Date().toISOString());
   }
   return { file, diffs, base, next };
 }

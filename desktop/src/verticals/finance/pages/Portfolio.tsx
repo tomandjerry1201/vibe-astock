@@ -22,6 +22,7 @@ import { PortfolioXrayCard, scrollToXray, usePortfolioXray, XrayBanner } from "@
 import { PortfolioPerfCard, usePortfolioPerf } from "@/components/PortfolioPerf";
 import { ScenarioReplayCard, useScenarioReplay } from "@/components/ScenarioReplay";
 import { TradeCsvImport, type TradeImportDone } from "@/components/TradeCsvImport";
+import { BrokerStatementImport } from "@/components/BrokerStatementImport";
 import { perfContextText } from "@/lib/perfView";
 import { replayContextText } from "@/lib/replayView";
 import { xrayContextText } from "@/lib/xrayView";
@@ -94,6 +95,15 @@ export function holdingContextLine(h: Holding): string {
     ? "现价没取到（市值、浮盈没算）"
     : `现价${h.price} 浮盈${h.pnl ?? "算不出"}(${h.pnl_pct == null ? "比例算不出" : `${h.pnl_pct}%`})`;
   return `${h.name}(${h.code},${h.currency}) ${h.shares}股 每股成本${h.cost} ${live} 已实现${h.realized_pnl} 分红${h.dividends}`;
+}
+
+/** 改动/导入前的数据存在本机数据库的备份表里；backup 是备份标识,不是磁盘目录 */
+export function BackupNotice({ when, backup, extra }: { when: "改动前" | "导入前"; backup: string; extra?: string }) {
+  return (
+    <p className="mt-1">
+      {when}的数据已在本机数据库留备份（备份标识：<span className="font-mono">{backup}</span>），需要回退时可按该备份标识从数据库导出恢复{extra ? `；${extra}` : ""}。
+    </p>
+  );
 }
 
 export function Portfolio({ tabs }: { tabs?: ReactNode } = {}) {
@@ -282,7 +292,7 @@ export function Portfolio({ tabs }: { tabs?: ReactNode } = {}) {
           <div>
             {migration.migrated.length > 0 && <p>已把 {migration.migrated.length} 条旧持有记录转成「期初持仓」流水，数量和成本照旧；没写建立日期的按今天记，可以删掉重记。</p>}
             {migration.removed_stale.length > 0 && <p>删掉了 {migration.removed_stale.length} 条旧持有记录（已转成流水的，或你确认不要的）。</p>}
-            {migration.backup && <p className="mt-1">改动前的原文件备份在数据目录的 <span className="font-mono">{migration.backup}</span>，里面有恢复说明。</p>}
+            {migration.backup && <BackupNotice when="改动前" backup={migration.backup} />}
             {migration.failed.map((f) => <p key={f.position_id} className="mt-1 text-destructive">{f.symbol}：{show(f.why)}</p>)}
           </div>
         </div>
@@ -299,7 +309,7 @@ export function Portfolio({ tabs }: { tabs?: ReactNode } = {}) {
           <Archive className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
           <div>
             <p>已从表格导入 {imported.imported} 笔流水，持仓和收益率按新的流水重新算了。</p>
-            <p className="mt-1">导入前的原文件备份在数据目录的 <span className="font-mono">{imported.backup}</span>，里面有恢复说明；导错了可以照着恢复，或在下面的流水列表里逐笔删。</p>
+            <BackupNotice when="导入前" backup={imported.backup} extra="也可以直接在下面的流水列表里逐笔删" />
           </div>
         </div>
       )}
@@ -471,6 +481,7 @@ export function Portfolio({ tabs }: { tabs?: ReactNode } = {}) {
         <p className="mt-2 text-[11px] text-muted-foreground/60">{TYPE_HINT[form.type]} 支持 A 股、港股和美股。只记已经发生的交易，不下单。</p>
       </GlassCard>
       <TradeCsvImport method={method} hide={hide} onDone={(d, r) => { setErr(null); setImported(r); void accept(Promise.resolve(d)); }} />
+      <BrokerStatementImport method={method} hide={hide} onDone={(d, r) => { setErr(null); setImported(r); void accept(Promise.resolve(d)); }} />
       </div>
 
       {err && (

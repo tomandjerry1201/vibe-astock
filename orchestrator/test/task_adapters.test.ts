@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import "../src/finance/register.ts";
@@ -10,6 +10,9 @@ import { detectPython } from "../src/init.ts";
 import { addReport } from "../src/report_library.ts";
 import { ProductTaskOperations, ReportTaskMaterials, splitQuickPassages } from "../src/task_adapters.ts";
 import { TaskRouteError, TaskRouter, makeResearchTask, type ResearchTask } from "../src/task_router.ts";
+import { cleanupDataRoot, resetStorage } from "./helpers/storage.ts";
+
+after(() => resetStorage());
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const PYTHON = process.env.VRA_PYTHON?.trim() || detectPython(REPO) || detectPython(path.join(REPO, ".."))
@@ -51,22 +54,26 @@ test("真实研报适配器绑定正文 revision 与字符数，加载时再次�
 
 test("路由后正文变化会在模型调用前被拒，超大资料 Auto 改走 Deep", async () => {
   const dataRoot = tmp();
-  const rec = await addReport(dataRoot, { name: "变化.md", content: b64("原始正文。") });
-  const materials = new ReportTaskMaterials(dataRoot);
-  const router = new TaskRouter({ materials, operations: new ProductTaskOperations({ repoRoot: REPO, dataRoot, python: PYTHON }) });
-  const route = await router.route(quickTask(rec.id));
-  const manifest = JSON.parse(fs.readFileSync(path.join(dataRoot, "knowledge/reports/manifest.json"), "utf8"));
-  const textFile = path.join(dataRoot, "knowledge/reports", manifest.reports[0].text_file);
-  fs.writeFileSync(textFile, "篡改正文。\n");
-  await assert.rejects(() => materials.load(route, route.materials.inputs[0]!), /不一致|发生变化/);
-
   const largeRoot = tmp();
-  const large = await addReport(largeRoot, { name: "大资料.txt", content: b64("大".repeat(40_001)) });
-  const largeMaterials = new ReportTaskMaterials(largeRoot);
-  const largeRouter = new TaskRouter({ materials: largeMaterials, operations: new ProductTaskOperations({ repoRoot: REPO, dataRoot: largeRoot, python: PYTHON }) });
-  assert.equal((await largeRouter.route(quickTask(large.id))).target, "deep");
-  await assert.rejects(() => largeRouter.route(quickTask(large.id, "quick")),
-    (error: unknown) => error instanceof TaskRouteError && error.code === "quick_not_eligible");
+  try {
+    const rec = await addReport(dataRoot, { name: "变化.md", content: b64("原始正文。") });
+    const materials = new ReportTaskMaterials(dataRoot);
+    const router = new TaskRouter({ materials, operations: new ProductTaskOperations({ repoRoot: REPO, dataRoot, python: PYTHON }) });
+    const route = await router.route(quickTask(rec.id));
+    const textFile = path.join(dataRoot, "knowledge/reports", rec.text_file);
+    fs.writeFileSync(textFile, "篡改正文。\n");
+    await assert.rejects(() => materials.load(route, route.materials.inputs[0]!), /不一致|发生变化/);
+
+    const large = await addReport(largeRoot, { name: "大资料.txt", content: b64("大".repeat(40_001)) });
+    const largeMaterials = new ReportTaskMaterials(largeRoot);
+    const largeRouter = new TaskRouter({ materials: largeMaterials, operations: new ProductTaskOperations({ repoRoot: REPO, dataRoot: largeRoot, python: PYTHON }) });
+    assert.equal((await largeRouter.route(quickTask(large.id))).target, "deep");
+    await assert.rejects(() => largeRouter.route(quickTask(large.id, "quick")),
+      (error: unknown) => error instanceof TaskRouteError && error.code === "quick_not_eligible");
+  } finally {
+    cleanupDataRoot(dataRoot);
+    cleanupDataRoot(largeRoot);
+  }
 });
 
 test("段落适配器优先保留完整段落，超长段按句边界切分且每段不超过上限", () => {

@@ -2,7 +2,7 @@
 /**
  * 模型 API 兼容矩阵:对 providers/<id>.json 模板指向的 **Chat Completions** 端点真跑 10 个小回合,机器判定 pass / partial / fail / error。
  * 只测产品「模型 API 大脑」真正依赖的能力 —— 六阶段研究、页面 Agent 对话、资料导入走的都是同一条 Chat Completions。
- * 结果写 .local/provider-matrix/<id>/<时间>/results.json + summary.md(不含任何密钥值),并给出模板 `direct` 段的建议值(不自动改模板)。
+ * 结果写主库 provider_matrix_runs 表 + .local/provider-matrix/<id>/<时间>/summary.md(不含任何密钥值),并给出模板 `direct` 段的建议值(不自动改模板)。
  * 用法:node orchestrator/src/finance/provider_matrix.ts --provider deepseek [--model M] [--base-url URL] [--tests 1,2,8] [--timeout-min 3]
  * key 只从模板声明的环境变量读(如 DEEPSEEK_API_KEY)。
  * 每项定义(可判定口径):
@@ -24,7 +24,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 
 import { chatCompletion, DirectTransportError, newTransportSessionId, type ChatContentPart, type ChatFunctionSpec, type ChatMessage, type ChatMultimodalMessage } from "../engines/direct_transport.ts";
-import { writeJson } from "../fsutil.ts";
+import { openDb, tx } from "../db.ts";
 import { loadProductConfig } from "../productConfig.ts";
 import { loadProviderProfile, providerUrlError, type ProviderProfileFile } from "../providers.ts";
 import { numberOption, optionValue, parseArgs } from "../run.ts";
@@ -214,14 +214,25 @@ export async function runMatrix(opts: { provider: string; model?: string; baseUR
   const ep: Endpoint = { baseURL, apiKey, model, provider: profile.id, timeoutMs: opts.timeoutMs ?? 3 * 60_000 };
   const want = new Set(opts.tests ?? [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
   const stamp = new Date().toISOString().replace(/[-:]/g, "").slice(0, 15);
-  const dir = path.join(pc.resolved.dataRoot, "provider-matrix", profile.id, stamp);
+  const dataRoot = pc.resolved.dataRoot;
+  const dir = path.join(dataRoot, "provider-matrix", profile.id, stamp);
   fs.mkdirSync(dir, { recursive: true });
   const cases: MatrixCase[] = [];
   const header = () => ({ provider: profile.id, model, base_url: baseURL, protocol: "chat_completions" });
+  const save = (payload: Record<string, unknown>) => {
+    const db = openDb(dataRoot);
+    const text = JSON.stringify(payload);
+    const now = new Date().toISOString();
+    tx(db, () => {
+      const row = db.prepare("SELECT id FROM provider_matrix_runs WHERE profile = ? AND stamp = ? ORDER BY id LIMIT 1").get(profile.id, stamp) as { id?: unknown } | undefined;
+      if (row) db.prepare("UPDATE provider_matrix_runs SET results = ? WHERE id = ?").run(text, Number(row.id));
+      else db.prepare("INSERT INTO provider_matrix_runs (profile, stamp, results, created_at) VALUES (?, ?, ?, ?)").run(profile.id, stamp, text, now);
+    });
+  };
   const rec = (no: number, name: string, t: TurnSummary, v: { verdict: MatrixCase["verdict"]; detail: string }, ms: number) => {
     cases.push({ no, name, verdict: v.verdict, detail: scrubWith(secrets, v.detail, 300), duration_ms: ms, calls: t.calls.length, rounds: t.rounds });
     console.error(`[matrix] ${no}. ${name}: ${v.verdict} — ${scrubWith(secrets, v.detail, 300)} (${Math.round(ms / 1000)}s)`);
-    writeJson(path.join(dir, "results.json"), { ...header(), cases });
+    save({ ...header(), cases });
   };
   const user = (content: string): ChatMessage => ({ role: "user", content });
   const run1 = async (no: number, name: string, messages: (ChatMessage | ChatMultimodalMessage)[], tools: LocalTool[] = [], extra: Parameters<typeof runTurn>[4] = {}) => {
@@ -281,7 +292,7 @@ export async function runMatrix(opts: { provider: string; model?: string; baseUR
     "| # | 项目 | 判定 | 说明 | 工具调用 | 请求轮数 | 耗时 s |", "|---|---|---|---|---|---|---|",
     ...cases.map((c) => `| ${c.no} | ${c.name} | ${c.verdict} | ${c.detail.replace(/\|/g, "/")} | ${c.calls} | ${c.rounds} | ${Math.round(c.duration_ms / 1000)} |`)].join("\n") + "\n";
   fs.writeFileSync(path.join(dir, "summary.md"), md);
-  writeJson(path.join(dir, "results.json"), { ...header(), tally, suggestion, cases });
+  save({ ...header(), tally, suggestion, cases });
   return { dir, cases, profile, suggestion };
 }
 

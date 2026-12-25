@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import "../src/finance/register.ts";
@@ -21,6 +21,9 @@ import { computeExcursion, eligibility, excursionSummary, settledFetch, type Exc
 import { MIN_PER_VERSION, modeChanged, modesPerformance, versionAt, type ModeCard, type ModeVersion } from "../src/finance/journal/modes.ts";
 import type { JournalRow } from "../src/finance/journal/rows.ts";
 import { journalAct, journalExcursion, journalView, type JournalView } from "../src/finance/journal/view.ts";
+import { cleanupDataRoot, resetStorage, seedLedger } from "./helpers/storage.ts";
+
+after(() => resetStorage());
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const PY = process.env.VRA_PYTHON ?? detectPython(REPO) ?? detectPython(path.join(REPO, "..")) ?? "python3";
@@ -124,7 +127,7 @@ test("模式卡业绩:按入场日落在哪个版本分段,归属看当时那版
 function withRoot(fn: (ctx: ServiceContext) => Promise<void>) {
   return async () => {
     const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), "vra-journal-review-"));
-    try { await fn({ repoRoot: REPO, dataRoot, python: "false", node: process.execPath }); } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
+    try { await fn({ repoRoot: REPO, dataRoot, python: "false", node: process.execPath }); } finally { cleanupDataRoot(dataRoot); }
   };
 }
 const NOW = new Date("2026-10-09T06:00:00Z"); // 北京时间 10-09 14:00
@@ -171,10 +174,7 @@ test("模式卡写入:建卡当天是第一版;内容改了开新版本、次日
   if (v.modes.available) assert.deepEqual(v.modes.cards.map((c) => [c.name, c.version_count, c.matched_trades]), [["首板接力", 3, 0]]);
 
   // 台账里一张坏卡:不用、计数;不能在它上面改
-  const file = path.join(ctx.dataRoot, "ledger", "mode_card.json");
-  const doc = JSON.parse(fs.readFileSync(file, "utf8")) as { records: Record<string, unknown>[] };
-  doc.records.push({ id: "broken", kind: "mode_card", created_at: "2026-10-01T00:00:00.000Z", updated_at: "2026-10-01T00:00:00.000Z", name: "坏卡", playbook: "打板", versions: [] });
-  fs.writeFileSync(file, JSON.stringify(doc));
+  seedLedger(ctx.dataRoot, "mode_card", [{ id: "broken", created_at: "2026-10-01T00:00:00.000Z", updated_at: "2026-10-01T00:00:00.000Z", name: "坏卡", playbook: "打板", versions: [] }]);
   assert.equal((await view(ctx)).invalid_cards, 1);
   await assert.rejects(save({ name: "a", playbook: "打板", card_id: "broken" }), bad(/不合台账规则/));
 
@@ -296,7 +296,7 @@ function fakeCtx(): ServiceContext & { setCfg(c: Cfg): void; calls(): Call[] } {
     calls: () => { try { return fs.readFileSync(path.join(repo, "calls.log"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as Call); } catch { return []; } },
   };
 }
-const cleanup = (ctx: ServiceContext) => fs.rmSync(ctx.repoRoot, { recursive: true, force: true });
+const cleanup = (ctx: ServiceContext) => { cleanupDataRoot(ctx.dataRoot); fs.rmSync(ctx.repoRoot, { recursive: true, force: true }); };
 const fill = (symbol: string, type: string, date: string, shares: number, price: number, extra: Record<string, unknown> = {}) => ({ symbol, type, date, shares, price, fee: 5, ...extra });
 
 /**
@@ -442,8 +442,10 @@ test("归因视图:默认用最近一个交易日的条件对账;按入场日把
       { date: "2026-10-08", metric: "highest_board", direction: "flat", updated_at: at("2026-10-09", "14:00") },
       { date: "2026-09-29", metric: "limit_up_count", direction: "down", updated_at: at("2026-09-29", "20:00") },
     ];
-    fs.writeFileSync(path.join(ctx.dataRoot, "ledger", "verification.json"), JSON.stringify({ schema_version: 1, kind: "verification",
-      records: items.map((r, i) => ({ id: `v${i}`, kind: "verification", created_at: r.updated_at, ...r })) }));
+    seedLedger(ctx.dataRoot, "verification", items.map((r, i) => {
+      const at = r.updated_at;
+      return { id: `v${i}`, ...r, created_at: at, updated_at: at };
+    }), { clear: true });
     const ids = ledgerInsertMany(ctx, { kind: "trade", records: [
       fill("600519", "buy", "2026-09-30", 1000, 10), fill("600519", "sell", "2026-10-08", 1000, 10.5),
       fill("000001", "buy", "2026-10-09", 1000, 10), fill("000001", "sell", "2026-10-09", 1000, 9.8),

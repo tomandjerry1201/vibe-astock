@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * 体检(scripts/doctor):一次性检查"这台机器能不能跑研究",每项给 ok / warn / fail / skip + 中文修复提示;
- * 只读(除了写一份报告到 <data_root>/doctor/<时间>.json 和一个写权限探针文件;--net 会把那次取数的信封与 raw 写到 <data_root>/mcp/doctor/),
+ * 只读(除了写一份报告到主库 doctor_reports 表和一个写权限探针文件;--net 会把那次取数的信封与 raw 写到 <data_root>/mcp/doctor/),
  * 不读写任何 Agent 的全局配置与登录态(本机订阅 Agent 只问版本与"是否已登录"),不联网(除非 --net)。
  * 报告里的路径以 <repo> 相对化、子进程输出经 redact 脱敏;数据根必须在产品根 realpath 之内且不是符号链接(同 init)。
  * 检查项:node 版本 · 产品配置链 · v1 旧配置残留 · 本机订阅 Agent(Claude Code / Codex / WorkBuddy)· 后台默认 AI 来源
@@ -15,7 +15,8 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { CONSTITUTION_REL } from "./config.ts";
-import { NOFOLLOW_FLAG, nowIso, privateFilePermissions, readJsonIfExists, sha256File, writeJson } from "./fsutil.ts";
+import { openDb } from "./db.ts";
+import { NOFOLLOW_FLAG, nowIso, privateFilePermissions, readJsonIfExists, sha256File } from "./fsutil.ts";
 import { assertDataRootInside, detectPython, gitignoreCovers, resolveDataRoot } from "./init.ts";
 import { loadSavedAgentPaths, probeClaude, probeCodeBuddy, probeCodex, type LocalAgentStatus } from "./local_agent_runtime.ts";
 import { loadProductConfig, type LoadedProductConfig } from "./productConfig.ts";
@@ -459,19 +460,25 @@ export async function runDoctor(opts: {
 
   const tallyOf = () => { const t: Record<CheckStatus, number> = { ok: 0, warn: 0, fail: 0, skip: 0 }; for (const c of checks) t[c.status] += 1; return t; };
   const exitOf = (t: Record<CheckStatus, number>): 0 | 2 | 3 => (t.fail ? 3 : t.warn ? 2 : 0);
-  let tally = tallyOf(); let exit_code = exitOf(tally);
+  let tally = tallyOf(); const exit_code = exitOf(tally);
+  const generatedAt = nowIso();
   let report: string | null = null;
   if (opts.writeReport !== false && dataRootOk) {
-    // 报告落盘:目标路径经 safePath(doctor/ 目录或文件是符号链接 → 拒绝,记 warn 不写);路径以 <repo> 相对化、detail 经 redact(报告可能被用户贴出去)
+    // 报告写入主库 doctor_reports 表(数据库路径由 db 层做符号链接与权限保护);路径以 <repo> 相对化、detail 经 redact(报告可能被用户贴出去)
     const rel = (x: string) => redact(x.split(repoRoot).join("<repo>"), 600);
     const safeChecks = checks.map((c) => ({ ...c, detail: rel(c.detail), ...(c.fix ? { fix: rel(c.fix) } : {}) }));
     try {
-      report = safePath({ dataRoot }, "doctor", `${nowIso().replace(/[-:]/g, "").slice(0, 15)}.json`);
-      writeJson(report, { generated_at: nowIso(), repoRoot: "<repo>", checks: safeChecks, tally, exit_code });
-    } catch (e) { report = null; add({ id: "report", title: "体检报告落盘", status: "warn", detail: `未写报告:${e instanceof Error ? e.message : String(e)}`, fix: "数据根内 doctor/ 不得是符号链接" }); }
+      const db = openDb(dataRoot);
+      const payload = { generated_at: generatedAt, repoRoot: "<repo>", checks: safeChecks, tally, exit_code };
+      const res = db.prepare("INSERT INTO doctor_reports (generated_at, report) VALUES (?, ?)").run(generatedAt, JSON.stringify(payload));
+      report = `doctor_reports/${Number(res.lastInsertRowid)}`;
+    } catch (e) {
+      report = null;
+      add({ id: "report", title: "体检报告落盘", status: "warn", detail: `未写报告:${rel(e instanceof Error ? e.message : String(e))}`, fix: "检查数据根与数据库是否可写(不要用符号链接替代数据根或数据库文件)" });
+      tally = tallyOf();  // 报告落盘失败只记 warn,不改变本次体检退出码
+    }
   }
-  tally = tallyOf(); exit_code = exitOf(tally);  // 报告落盘失败的 warn 也计入
-  return { generated_at: nowIso(), repoRoot, dataRoot, checks, tally, exit_code, report };
+  return { generated_at: generatedAt, repoRoot, dataRoot, checks, tally, exit_code, report };
 }
 
 export function formatDoctor(r: DoctorResult): string {

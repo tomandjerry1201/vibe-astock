@@ -10,6 +10,12 @@ import { fileURLToPath } from "node:url";
 import { batchExitCode, batchSummaryMarkdown, collectRun, runBatch } from "../src/batch.ts";
 import { alertsMarkdown, diffEvidence, pickRuns, runAlerts } from "../src/alerts.ts";
 import { evidenceAlerts, ServiceError } from "../src/service.ts";
+import { cleanupDataRoot, testDb } from "./helpers/storage.ts";
+
+function cleanupRepo(repo: string): void {
+  cleanupDataRoot(path.join(repo, ".local"));
+  fs.rmSync(repo, { recursive: true, force: true });
+}
 
 test("观测日行情跨日对齐，财务资料期和不同来源仍严格分开", () => {
   const quote = (period: string, value: number, source = "tencent") => ({ id: `ev-${period}-${source}`, field: "price", period, value, source, unit: "元" });
@@ -93,7 +99,7 @@ test("batch:--provider / --model 覆盖后台默认,批次开始前解析一次�
     // --no-agent 不解析来源
     runBatch({ symbols: ["300308"], batchId: "bt-dry", repoRoot: repo, noAgent: true, runner });
     assert.equal(envs.at(-1)!.VRA_REQUEST_LLM_META, undefined);
-  } finally { fs.rmSync(repo, { recursive: true, force: true }); }
+  } finally { cleanupRepo(repo); }
   // 命令行入口:v1 参数(含等号写法)报错并指路,不悄悄用后台默认跑
   const batchCli = fileURLToPath(new URL("../src/batch.ts", import.meta.url));
   for (const flag of ["--engine=codex", "--auth", "--codex-home=/x"]) {
@@ -116,7 +122,7 @@ test("batch:--provider / --model 覆盖后台默认,批次开始前解析一次�
     assert.equal(r.status, 1, r.stderr);
     assert.match(r.stderr, /nosuch-provider-xyz/, "报错说的是命令行指定的来源,不是「没配后台默认」");
     assert.deepEqual(fs.readdirSync(empty).filter((f) => f === "runs" || f === "batches"), [], "解析失败不留运行");
-  } finally { fs.rmSync(empty, { recursive: true, force: true }); }
+  } finally { cleanupDataRoot(empty); }
 });
 
 test("batch:汇总只转录各运行产物;runner 注入不真跑;非法代码记错", () => {
@@ -133,15 +139,20 @@ test("batch:汇总只转录各运行产物;runner 注入不真跑;非法代码�
   assert.throws(() => runBatch({ symbols: ["300308"], endpoints: "all" as never, repoRoot: repo, runner: () => ({ status: 0 }) }), /endpoints/);
   const md = fs.readFileSync(path.join(r.dir, "summary.md"), "utf8");
   assert.ok(md.includes("bt1-300308") && md.includes("非法代码") && !md.includes("建仓"));
+  const batchRow = testDb(path.join(repo, ".local")).prepare("SELECT summary FROM batches WHERE batch_id = ?").get("bt1") as { summary?: string } | undefined;
+  assert.ok(batchRow, "批次汇总应写入 batches 表");
+  assert.deepEqual(JSON.parse(String(batchRow.summary)), { batch_id: "bt1", items: r.items });
+  assert.equal(fs.existsSync(path.join(r.dir, "summary.json")), false, "不再写 summary.json");
   const it = collectRun(path.join(repo, ".local", "runs", "a2"), "300308", "a2", 0, 1000);
   assert.equal(it.standard_columns?.pe_deducted_x4, "calc-1111111111111111");
   assert.ok(batchSummaryMarkdown("x", [it]).includes("calc-1111111111111111"));
+  cleanupRepo(repo);
 });
 
 test("HTTP 变化提醒沿用当前数据根且只读，不读取或覆盖默认用户档案", (t) => {
   const repo = repoWithRuns();
   const isolated = fs.mkdtempSync(path.join(os.tmpdir(), "vra-alert-isolated-"));
-  t.after(() => { fs.rmSync(repo, { recursive: true, force: true }); fs.rmSync(isolated, { recursive: true, force: true }); });
+  t.after(() => { cleanupRepo(repo); cleanupDataRoot(isolated); });
   const ctx = { repoRoot: repo, dataRoot: isolated, python: "python3", node: process.execPath };
   assert.throws(() => evidenceAlerts(ctx, { symbol: "300308" }), e => e instanceof ServiceError && e.code === "need_two_runs");
   assert.ok(!fs.existsSync(path.join(repo, ".local", "alerts")));
@@ -217,6 +228,15 @@ test("alerts:按事实键对齐两次运行;只列两值;默认取同标的最�
   // 同源同键同值(两个端点报同一事实)→ 去重不报错
   const same = diffEvidence([{ id: "ev-1", field: "pe_ttm", value: 50, unit: "倍", period: "p", source: "s" }, { id: "ev-2", field: "pe_ttm", value: 50, unit: "倍", period: "p", source: "s" }], [{ id: "ev-3", field: "pe_ttm", value: 52, unit: "倍", period: "p", source: "s" }]);
   assert.deepEqual(same.map((d) => [d.kind, d.base?.id]), [["changed", "ev-1"]]);
+  // 变化提醒 JSON 结果进 run_alert_diffs 表,不再写 .json 文件(对比报告 .md 仍在原路径)
+  const alertRows = testDb(path.join(repo, ".local")).prepare("SELECT symbol, base_run_id, next_run_id, diffs, created_at FROM run_alert_diffs").all() as Array<Record<string, unknown>>;
+  assert.equal(alertRows.length, 1);
+  assert.deepEqual([alertRows[0]!.symbol, alertRows[0]!.base_run_id, alertRows[0]!.next_run_id], ["300308", "a1", "a2"]);
+  assert.equal((JSON.parse(String(alertRows[0]!.diffs)) as unknown[]).length, 2);
+  assert.ok(Number.isFinite(Date.parse(String(alertRows[0]!.created_at))));
+  assert.equal(fs.existsSync(path.join(repo, ".local", "alerts", "SZ_300308", "a2.json")), false);
+  assert.ok(fs.existsSync(r.file));
+  cleanupRepo(repo);
 });
 
 test("🔴 同一 batch-id 重跑被拒(退出码 3)时,目录里旧的 complete 清单和报告不算本次结果,批次退出码非 0(审计 A12)", () => {
@@ -260,4 +280,5 @@ test("🔴 同一 batch-id 重跑被拒(退出码 3)时,目录里旧的 complete
   // 状态拿不到也算失败
   assert.equal(batchExitCode([{ ...r3.items[0], status: null }]), 2);
   assert.equal(batchExitCode([{ ...r3.items[0], status: "incomplete" }]), 0);
+  cleanupRepo(repo);
 });

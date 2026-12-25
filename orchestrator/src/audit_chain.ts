@@ -12,16 +12,17 @@
  * ⚠️ 登记失败**不能**拦住原来的操作(研究照常结束、台账照常保存)——调用方吞掉错误、只打一行日志;
  *    没登记上的对象下次核对会显示成「没登记」或「和登记时不一样」,不会被说成没问题。
  *
- * 落盘:`<dataRoot>/audit/chain.jsonl`,一行一条,只追加,写入持台账同一套文件锁(`ledger.withLock`)。
- * ⚠️ 这把锁挡得住同时写;只有「上一个持锁的进程已经死掉、锁被回收」那一瞬间有竞争窗口(见 ledger.ts)。
- *    万一两条因此撞上同一个序号,核对会把后一条报成「接不上」—— 宁可多报一处,不会悄悄漏掉。
- *    不为此放宽链的规则:放宽了,别人也就能往链上插一条「同号」的登记。
+ * 落盘:`<dataRoot>/data.sqlite3` 的 `audit_chain` 表,一行一条登记,只追加。
+ * 追加在 `BEGIN IMMEDIATE` 事务内读取上一条的 seq/hash 后插入,多进程并发也只会串行成一条连续的链。
+ * ⚠️ 登记失败不阻塞台账保存由调用方保证(见 service.ts)。
+ * `chainFile` 仅保留旧诊断路径(迁移/排查时对照用),登记簿读写不再经过该文件。
  */
 import fs from "node:fs";
 import path from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 
-import { NOFOLLOW_FLAG, nowIso, sha256File, sha256Text } from "./fsutil.ts";
-import { withLock } from "./ledger.ts";
+import { DbError, isSqliteBusy, isSqliteCorruption, openDb, tx } from "./db.ts";
+import { nowIso, sha256File, sha256Text } from "./fsutil.ts";
 
 export const GENESIS = "0".repeat(64);
 
@@ -69,6 +70,7 @@ export class AuditError extends Error {
   }
 }
 
+/** 旧版登记簿文件路径;仅用于迁移对照/诊断,当前读写走 `audit_chain` 表。 */
 export function chainFile(dataRoot: string): string {
   return path.join(dataRoot, "audit", "chain.jsonl");
 }
@@ -184,62 +186,134 @@ export function parseChain(text: string): ParsedChain {
   return { entries, problems };
 }
 
-/** 登记簿所在的文件夹不能是链接:否则读写都落到别处去了 */
-function guardChainDir(dataRoot: string): void {
-  let st: fs.Stats;
-  try { st = fs.lstatSync(path.dirname(chainFile(dataRoot))); } catch { return; }
-  if (st.isSymbolicLink()) throw new AuditError("chain_link", "登记簿所在的文件夹是一个符号链接，不读它（可能被人换掉了）");
+/* ---------------- 数据库读写 ---------------- */
+
+const AUDIT_COLUMNS = "seq, at, subject, ref, action, content, files, prev, hash";
+type AuditRow = Record<string, unknown>;
+
+function mapAuditDbError(e: unknown, context: string): never {
+  if (e instanceof AuditError) throw e;
+  const detail = e instanceof Error ? e.message : String(e);
+  if (e instanceof DbError) {
+    if (e.code === "db_symlink") {
+      throw new AuditError("chain_link", "登记簿数据库是一个符号链接，不读它（可能被人换掉了）");
+    }
+    if (e.code === "db_busy") {
+      throw new AuditError("chain_busy", `登记簿数据库正被占用,请稍后重试(${context}):${e.message}`);
+    }
+    const why = e.code === "db_newer_version"
+      ? `数据库是更新版本的程序创建的,请升级后再打开(${e.message})`
+      : `数据库不可用(${e.code}):${e.message}`;
+    throw new AuditError("chain_corrupt", `登记簿${why};已保留原数据库,请从备份恢复或人工处理`);
+  }
+  if (isSqliteBusy(e)) throw new AuditError("chain_busy", `登记簿数据库正被占用,请稍后重试(${context}):${detail}`);
+  if (isSqliteCorruption(e)) {
+    throw new AuditError("chain_corrupt", `登记簿数据库损坏(${context}):${detail};已保留原数据库,请从备份恢复或人工处理`);
+  }
+  throw e;
 }
 
+function openAuditDb(dataRoot: string): DatabaseSync {
+  try {
+    return openDb(dataRoot);
+  } catch (e) {
+    mapAuditDbError(e, "打开登记簿数据库");
+  }
+}
+
+function withAuditDb<T>(dataRoot: string, fn: (db: DatabaseSync) => T): T {
+  const db = openAuditDb(dataRoot);
+  try {
+    return fn(db);
+  } catch (e) {
+    mapAuditDbError(e, "访问登记簿数据库");
+  }
+}
+
+function loadAuditRows(db: DatabaseSync): AuditRow[] {
+  return db.prepare(`SELECT ${AUDIT_COLUMNS} FROM audit_chain ORDER BY seq ASC`).all() as AuditRow[];
+}
+
+function rowToEntry(row: AuditRow): AuditEntry | null {
+  let files: unknown = undefined;
+  if (row.files !== null && row.files !== undefined) {
+    try {
+      files = JSON.parse(String(row.files));
+    } catch (e) {
+      throw new AuditError(
+        "chain_corrupt",
+        `登记簿第 ${String(row.seq)} 条的 files 不是合法 JSON(${e instanceof Error ? e.message : String(e)});已保留原数据库,请人工处理`,
+      );
+    }
+  }
+  const entry: Record<string, unknown> = {
+    seq: Number(row.seq),
+    at: row.at,
+    subject: row.subject,
+    ref: row.ref,
+    action: row.action,
+    content: row.content,
+  };
+  if (files !== undefined) entry.files = files;
+  entry.prev = row.prev;
+  entry.hash = row.hash;
+  return asEntry(entry);
+}
+
+/** 把登记簿表还原成旧版 JSONL 文本,复用原有 `parseChain` 的复算与报错文案。 */
 function readChainText(dataRoot: string): string {
-  guardChainDir(dataRoot);
-  const file = chainFile(dataRoot);
-  if (!fs.existsSync(file)) return "";
-  if (fs.lstatSync(file).isSymbolicLink()) throw new AuditError("chain_link", "登记簿是一个符号链接，不读它（可能被人换掉了）");
-  return fs.readFileSync(file, "utf8");
+  const rows = withAuditDb(dataRoot, (db) => loadAuditRows(db));
+  return rows.map((row) => JSON.stringify(rowToEntry(row) ?? row)).join("\n") + (rows.length ? "\n" : "");
 }
 
 /* ---------------- 写链 ---------------- */
 
-/** 最后一条格式完整的登记:先看最后一行,读不出来再整份解析 */
-function lastEntry(text: string): AuditEntry | null {
-  const lines = text.split("\n").filter((l) => l.trim());
-  const tail = lines.at(-1);
-  if (tail) {
-    try { const e = asEntry(JSON.parse(tail)); if (e) return e; } catch { /* 走整份解析 */ }
-  }
-  return parseChain(text).entries.at(-1) ?? null;
-}
-
-/** 追加若干条(同一次写入、同一把锁)。返回写进去的登记 */
+/** 追加若干条(同一事务)。返回写进去的登记 */
 export function appendAudit(dataRoot: string, items: readonly AuditInput[]): AuditEntry[] {
   if (!items.length) return [];
-  const file = chainFile(dataRoot);
-  guardChainDir(dataRoot);   // 锁文件也建在这个文件夹里:先查,别把锁写到别处
-  return withLock(file, () => {
-    const text = readChainText(dataRoot);
-    const last = lastEntry(text);
-    let prev = last?.hash ?? GENESIS;
-    let seq = last?.seq ?? 0;
-    const at = nowIso();
-    const out = items.map((it) => {
-      seq += 1;
-      const base: Omit<AuditEntry, "hash"> = { seq, at, subject: it.subject, ref: it.ref, action: it.action, content: it.content, ...(it.files ? { files: it.files } : {}), prev };
-      const e: AuditEntry = { ...base, hash: entryHash(base) };
-      prev = e.hash;
-      return e;
-    });
-    // 上一次写到一半断掉、没留换行:先补一个,别让新登记和半截粘成同一行(那样新的这条也读不出来)
-    const lead = text && !text.endsWith("\n") ? "\n" : "";
-    const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | NOFOLLOW_FLAG, 0o600);
-    try {
-      fs.writeSync(fd, Buffer.from(lead + out.map((e) => JSON.stringify(e)).join("\n") + "\n", "utf8"));
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
-    return out;
-  });
+  return withAuditDb(dataRoot, (db) =>
+    tx(db, () => {
+      const lastRow = db.prepare(`SELECT ${AUDIT_COLUMNS} FROM audit_chain ORDER BY seq DESC LIMIT 1`).get() as AuditRow | undefined;
+      let prev = GENESIS;
+      let seq = 0;
+      if (lastRow) {
+        const last = rowToEntry(lastRow);
+        if (!last) {
+          throw new AuditError(
+            "chain_corrupt",
+            `登记簿最后一条格式不对(seq ${String(lastRow.seq)}),已停止追加,原数据库未改动;请人工核对后再试`,
+          );
+        }
+        prev = last.hash;
+        seq = last.seq;
+      }
+      const at = nowIso();
+      const out = items.map((it) => {
+        seq += 1;
+        const base: Omit<AuditEntry, "hash"> = { seq, at, subject: it.subject, ref: it.ref, action: it.action, content: it.content, ...(it.files ? { files: it.files } : {}), prev };
+        const e: AuditEntry = { ...base, hash: entryHash(base) };
+        prev = e.hash;
+        return e;
+      });
+      const stmt = db.prepare(
+        "INSERT INTO audit_chain (seq, at, subject, ref, action, content, files, prev, hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      );
+      for (const e of out) {
+        stmt.run(
+          e.seq,
+          e.at,
+          e.subject,
+          e.ref,
+          e.action,
+          e.content,
+          e.files ? JSON.stringify(e.files) : null,
+          e.prev,
+          e.hash,
+        );
+      }
+      return out;
+    }),
+  );
 }
 
 /* ---------------- 核对 ---------------- */

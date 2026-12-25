@@ -78,7 +78,7 @@ const reviewSection = (ids: readonly string[]) => ({
  * ⚠️ 不必登记全部字段:界面对没登记的退回**原键名**照常渲染。
  */
 export const FINANCE_FIELD_LABELS: Record<string, string> = {
-  symbol: "代码", name: "名称", account: "账户", shares: "数量", cost: "成本",
+  symbol: "代码", name: "名称", account: "账户", broker: "券商", source_ref: "来源指纹", fee_detail: "费用明细", shares: "数量", cost: "成本",
   opened_at: "建立日期", note: "备注", title: "标题", statement: "内容",
   review_by: "复核日期", status: "状态", type: "类型", thesis_id: "关联论点",
   due: "到期日", ref: "关联", tag: "分组", category: "分类", body: "正文",
@@ -132,6 +132,8 @@ export const FINANCE_LEDGER_KINDS: Record<string, LedgerKindDef> = {
    * 各类型要哪些字段(买卖要数量和成交价、分红要金额、送转要比例)由重放逐条检查,不对的写原因、不参与计算 ——
    * 这里只做类型与范围校验(台账校验不支持「按类型要求字段」)。
    * `migrated_from`:从旧 `position` 记录迁移来的期初持仓,记原记录 id,迁移据此去重。
+   * `broker` / `source_ref` / `fee_detail`:交割单导入的可选来源字段(旧记录没有也合法),
+   * 不参与持仓重放与排序,只随流水保存;`source_ref` 是导入幂等去重键。
    */
   trade: {
     label: "交易流水",
@@ -139,7 +141,14 @@ export const FINANCE_LEDGER_KINDS: Record<string, LedgerKindDef> = {
     properties: {
       symbol: REQUIRED_SYMBOL,
       name: TEXT(40),
+      /** 账户名(交割单导入时记券商名,旧记录没有这个字段) */
       account: TEXT(40),
+      /** 券商名,如「世纪证券」;旧记录没有这个字段 */
+      broker: TEXT(40),
+      /** 来源行指纹(交割单导入的幂等去重键,如 `sjzq1:<hash>`);旧记录没有 */
+      source_ref: TEXT(120),
+      /** 六项费用明细 JSON 文本(总费用仍在 fee);旧记录没有 */
+      fee_detail: TEXT(400),
       type: { type: "string", enum: ["opening", "buy", "sell", "dividend", "split"] },
       date: { type: "string", format: "date" },
       shares: { type: "number", exclusiveMinimum: 0 },

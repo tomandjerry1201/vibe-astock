@@ -7,6 +7,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import { readResearchControl, removeResearchControl, reserveResearch, updateResearchControl, requestResearchCancellation, researchDecision, ResearchControlError, type ResearchControl } from "./research_control.ts";
+import { loadRunManifests, removeRunIndex } from "./runs_index.ts";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -298,6 +299,14 @@ export async function fetchEndpoint(
   if (snapshotUsable(hit, consistency, epMaxAge)) {
     return { ...(hit as NonNullable<typeof hit>).payload, cached: true, fetched_at: (hit as NonNullable<typeof hit>).fetched_at };
   }
+  // 历史日期(已过去且在本地只读派生数据覆盖范围内):直接由本地派生数据返回端点结果,
+  // 不联网、不写盘、不写/不覆盖快照;今日/未来/未覆盖/无数据返回 null 走原路径。显式 fresh 保持原行为。
+  // 按需加载垂类历史适配层,避免 Core 静态依赖垂类包。
+  if (consistency.mode !== "fresh" && typeof args.trade_date === "string" && args.trade_date !== "") {
+    const { historyEndpointResult } = await import("./finance/history_endpoints.ts");
+    const historical = historyEndpointResult(ctx, ep.id, args);
+    if (historical) return historical;
+  }
   if (consistency.mode === "cache_only") {
     throw new ServiceError("no_snapshot", `端点 ${ep.id} 没有可用快照,而本次要求只读缓存(不联网)`);
   }
@@ -542,6 +551,7 @@ export function startResearch(ctx: ServiceContext, req: { symbol: string; compan
   try {
     if (fs.existsSync(runDir) && fs.readdirSync(runDir).length) throw new ServiceError("run_exists", "研究编号已使用，请创建新的研究");
     control = reserveResearch(ctx.dataRoot, runId);
+    try { removeRunIndex(ctx.dataRoot, runId); } catch (e) { console.error(`[research] 清理运行索引失败:${redact(String(e), 160)}`); }
     fs.mkdirSync(runDir, { recursive: true });
     childEnv.VRA_RESEARCH_CONTROL_TOKEN = control.token;
     const child = spawn(ctx.node, argv, { cwd: ctx.repoRoot, detached: true, windowsHide: true, stdio: ["ignore", out, out], env: childEnv });
@@ -775,9 +785,12 @@ export function listRuns(ctx: ServiceContext, limit = 50): { run_id: string; sta
   const root = path.join(path.resolve(ctx.dataRoot), "runs");
   if (!fs.existsSync(root)) return [];
   const n = Math.min(Math.max(Number(limit) || 50, 1), 500);
-  return fs.readdirSync(root).filter((d) => RUN_ID_RE.test(d) && fs.lstatSync(path.join(root, d)).isDirectory()).sort().reverse().slice(0, n).map((d) => {
+  const ids = fs.readdirSync(root).filter((d) => RUN_ID_RE.test(d) && fs.lstatSync(path.join(root, d)).isDirectory()).sort().reverse().slice(0, n);
+  if (!ids.length) return [];
+  const manifests = loadRunManifests(ctx.dataRoot, ids);
+  return ids.map((d) => {
     let m: Record<string, unknown> | null = null;
-    try { const mp = safePath(ctx, "runs", d, "manifest.json"); if (fs.existsSync(mp) && fs.lstatSync(mp).isFile()) m = readJsonIfExists<Record<string, unknown>>(mp); } catch { m = null; }  // manifest 是链接 → 当作不可读
+    try { m = manifests.get(d) ?? null; } catch { m = null; }
     // 阶段明细读不出来时给 null,**不给 0** —— 0 会被读成"一个阶段都没跑",而真相是"不知道"
     const st = Array.isArray(m?.stages) ? (m.stages as { status?: unknown }[]) : null;
     let controlStatus: string | null = null;
@@ -816,8 +829,8 @@ export function listRuns(ctx: ServiceContext, limit = 50): { run_id: string; sta
  *      不能删(可能正跑到一半,删了把半截运行连同已烧的额度一起抹掉);
  *   ④ **清单损坏**(是文件但 JSON 解析失败)→ manifest_corrupt:同上,数据已不可信,拒删并提示;
  *   ⑤ **清单未结束**(finished_at 缺失或非法时间)→ run_in_progress:还在写盘;
- *   ⑥ 进程级兜底:control(owner.json)明确未收尾(存在且 finished_at=null)→ run_in_progress;
- *      control 读不出来(损坏 / 路径含链接)→ control_unreadable,同样拒删。
+ *   ⑥ 进程级兜底:control 记录明确未收尾(存在且 finished_at=null)→ run_in_progress;
+ *      control 读不出来(损坏 / 数据库不可读)→ control_unreadable,同样拒删。
  * 全部通过才删:先删 control 记录,再 rmSync 运行目录(顺序理由见下)。
  * 删除这两步自身失败(EACCES / EBUSY / ENOTEMPTY)→ delete_failed,不让 fs 的 errno 直接变成 500。
  */
@@ -836,8 +849,8 @@ export function deleteRun(ctx: ServiceContext, runId: string): { run_id: string;
   const finished = m.finished_at;
   if (typeof finished !== "string" || !Number.isFinite(Date.parse(finished)))
     throw new ServiceError("run_in_progress", "该研究还在进行中(清单未记录结束时间),等它跑完再删");
-  // ⑥ 进程级兜底:control(owner.json)比 manifest 更实时,worker 还在就拦住。
-  //    读不出来(损坏 / 路径含链接 / 权限)同样拒删:它抛的是 ResearchControlError,不是 ServiceError,
+  // ⑥ 进程级兜底:control 记录比 manifest 更实时,worker 还在就拦住。
+  //    读不出来(损坏 / 数据库不可读)同样拒删:它抛的是 ResearchControlError,不是 ServiceError,
   //    吞掉就等于"少了一条证据照删",而本函数的规矩是任何一条证据给不出"已结束"就不删。
   let control: ResearchControl | null;
   try { control = readResearchControl(ctx.dataRoot, id); }
@@ -845,21 +858,22 @@ export function deleteRun(ctx: ServiceContext, runId: string): { run_id: string;
     // 只有 ResearchControlError 是"记录本身有问题";EACCES/EMFILE 这类是环境故障,
     // 一律说成"损坏"会把排查引到错的方向,所以非预期异常要留一行根因(拒删的结论不变)
     if (!(e instanceof ResearchControlError)) console.error(`[deleteRun] 读取进程记录异常:${redact(e instanceof Error ? e.message : String(e), 200)}`);
-    throw new ServiceError("control_unreadable", "该研究的进程记录读不出来(可能损坏,也可能是权限或路径问题),无法确认它是否还在跑,未删除;如确认这次运行早已结束,可手动删除该运行目录与 .local/research-control/<run-id>");
+    throw new ServiceError("control_unreadable", "该研究的进程记录读不出来(可能损坏,也可能是权限或数据库不可用),无法确认它是否还在跑,未删除;如确认这次运行早已结束,可手动删除该运行目录与数据库中的研究控制记录");
   }
   if (control && !control.finished_at) throw new ServiceError("run_in_progress", "该研究还在进行中,等它跑完再删");
   // 先清进程记录再删运行目录:反过来的话这一步失败就只剩孤儿 control(reserveResearch 靠它判 run_exists),
   // 而且用户已经看到目录没了却收到报错。这个顺序下第一步失败时运行目录还原封不动。
-  // 两步都要接:它们抛的是 fs 的 errno 错误(EACCES/EBUSY/ENOTEMPTY),不是 ServiceError ——
+  // 两步都要接:它们抛的可能是 fs 的 errno 错误(EACCES/EBUSY/ENOTEMPTY)或数据库错误 ——
   // 不接就直接 500 "internal",正好把上面 ⑥ 刚堵住的洞在这里重新开一个。
   try {
     removeResearchControl(ctx.dataRoot, id);
     fs.rmSync(dir, { recursive: true, force: true });
   } catch (e) {
-    const code = (e as NodeJS.ErrnoException).code ?? "unknown";
+    const code = (e as { code?: string; errcode?: number }).code ?? (e as { errcode?: number }).errcode ?? "unknown";
     console.error(`[deleteRun] 删除未完成(${code}):${redact(e instanceof Error ? e.message : String(e), 200)}`);
     throw new ServiceError("delete_failed", `删除没能完成(${code}),这次归档可能只删掉了一部分,请检查该运行目录的权限或是否被其他程序占用`);
   }
+  try { removeRunIndex(ctx.dataRoot, id); } catch (e) { console.error(`[deleteRun] 清理运行索引失败:${redact(e instanceof Error ? e.message : String(e), 200)}`); }
   auditQuietly(ctx, [{ subject: "run", ref: id, action: "remove", content: null }]);
   return { run_id: id, deleted: true };
 }

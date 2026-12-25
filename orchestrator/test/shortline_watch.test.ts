@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 
 import "../src/finance/register.ts";
 import "../src/finance/register_tasks.ts";
@@ -12,6 +12,9 @@ import {
   shortlineWatchAct, shortlineWatchAlerts, sourcesOf, wquotesOf, type WQuote,
 } from "../src/finance/shortline/watch.ts";
 import { listViews } from "../src/views.ts";
+import { cleanupDataRoot, execSql, execSqlUnchecked, resetStorage, testDb } from "./helpers/storage.ts";
+
+after(() => { resetStorage(); resetWatchState(); });
 
 const DAY = "2026-10-12";             // 周一
 const PREV = "2026-10-09";
@@ -21,7 +24,7 @@ const signal = new AbortController().signal;
 function tmpCtx(): ServiceContext {
   return { repoRoot: process.cwd(), dataRoot: fs.mkdtempSync(path.join(os.tmpdir(), "vra-watch-")), python: "python3", node: process.execPath };
 }
-const clean = (ctx: ServiceContext) => { fs.rmSync(ctx.dataRoot, { recursive: true, force: true }); resetWatchState(); };
+const clean = (ctx: ServiceContext) => { cleanupDataRoot(ctx.dataRoot); resetWatchState(); };
 
 const key = (c: string) => `${/^6/.test(c) ? "sh" : "sz"}${c}`;
 type Q = { price: number; pct?: number; limit_up?: number; time?: string; name?: string; amount_wan?: number };
@@ -206,8 +209,10 @@ test("盘中轮询:持仓 / 梯队每次现取,大票 30 秒一次;3 分钟内�
     const up = v2.alerts.find((a) => a.kind === "急拉")!;
     assert.deepEqual([up.ts, up.sources], ["10:01:30", ["持仓", "昨日1板"]]);
     assert.ok(quotesAsked(w).includes("600100"), "过了 30 秒大票重取");
-    // 写进当天文件,后台重启后接着显示
-    assert.equal(fs.readFileSync(alertsFile(ctx.dataRoot, DAY), "utf8").trim().split("\n").length, 3);
+    // 写进主库 watch_alerts,后台重启后接着显示
+    assert.equal(loadAlerts(ctx.dataRoot, DAY).length, 3);
+    assert.equal((testDb(ctx.dataRoot).prepare("SELECT COUNT(*) AS n FROM watch_alerts WHERE day = ?").get(DAY) as { n: number }).n, 3);
+    assert.equal(fs.existsSync(alertsFile(ctx.dataRoot, DAY)), false, "不再写旧 jsonl 文件");
     resetWatchState();
     c.set("10:01:40");
     const v3 = await poll(ctx, w, c);
@@ -304,14 +309,18 @@ test("取不到的照实说:日历没取到、日历日期对不上、名单没�
 test("异动回看:坏行跳过;日期要合法、不能是以后;写动作只认 poll;视图已登记", async () => {
   const ctx = tmpCtx();
   try {
-    fs.mkdirSync(path.dirname(alertsFile(ctx.dataRoot, PREV)), { recursive: true });
-    fs.writeFileSync(alertsFile(ctx.dataRoot, PREV), [
+    testDb(ctx.dataRoot);
+    const rows = [
       JSON.stringify({ ts: "10:00:00", code: "000001", name: "甲", kind: "急拉", change_pct: 2, price: 10, pct: 3, msg: "x", sources: [] }),
       "{坏行",
       JSON.stringify({ ts: "10:01:00", code: "00700", name: "港股", kind: "急拉", msg: "x", sources: [] }),
       JSON.stringify({ ts: "10:02:00", code: "000002", name: "乙", kind: "乱写", msg: "x", sources: [] }),
       JSON.stringify({ ts: "10:03:00", code: "000003", name: "丙", kind: "封板", change_pct: null, price: 11, pct: 10, msg: "y", sources: ["自选"] }),
-    ].join("\n"));
+    ];
+    for (const payload of rows) {
+      if (payload === "{坏行") execSqlUnchecked(ctx.dataRoot, "INSERT INTO watch_alerts (day, payload) VALUES (?, ?)", [PREV, payload]);
+      else execSql(ctx.dataRoot, "INSERT INTO watch_alerts (day, payload) VALUES (?, ?)", [PREV, payload]);
+    }
     assert.deepEqual(loadAlerts(ctx.dataRoot, PREV).map((a) => a.code), ["000003", "000001"], "新的在前");
     assert.deepEqual((await shortlineWatchAlerts(ctx, { date: PREV }, signal, sh("10:00"))).alerts.length, 2);
     await assert.rejects(shortlineWatchAlerts(ctx, { date: "2026-13-01" }, signal, sh("10:00")), ServiceError);

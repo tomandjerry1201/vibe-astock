@@ -10,18 +10,20 @@
  *    这句话界面上要原样说给用户 —— 不能让人以为装了就会准点推。
  * 🔴 门判定**取不到**(网络断、上游挂)时**不跑**,并在收件箱说明一次;不当成「开门」去跑。
  *    宁可少推一天,也不在本该休息的日子推一份看着正常的东西。
- * 🔴 群机器人地址 / Bark 设备 Key 本身就是凭据(拿到就能发消息):只存本机 `notify/settings.json`(仅当前用户可读),
- *    接口只回显打码后的地址;错误信息里一律去掉地址、key 和签名密钥。
+ * 🔴 群机器人地址 / Bark 设备 Key 本身就是凭据(拿到就能发消息):只存本机主库 `data.sqlite3` 的 `notify_settings` 表
+ *    (随主库 0600),接口只回显打码后的地址;错误信息里一律去掉地址、key 和签名密钥。
  *
- * 数据落在 `<dataRoot>/notify/`:settings.json(设置,0600)/ state.json(各任务上次运行)/ inbox.json(收件箱,最多 300 条)。
+ * 数据落在 `<dataRoot>/data.sqlite3`:notify_settings(设置,单行 id=1)/ notify_state(各任务上次运行)/ inbox_messages(收件箱,最多 300 条)/
+ * leases(跨进程调度租约 `notify_tick`)。
  */
 import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 
 import { UI_PORT } from "./brand.ts";
-import { NOFOLLOW_FLAG, restrictPrivateFileAsync, writeJson } from "./fsutil.ts";
+import { DbError, openDb, tx } from "./db.ts";
 import { ServiceError, type ServiceContext } from "./service.ts";
 
 // ---------------------------------------------------------------- 契约
@@ -160,52 +162,68 @@ const DEFAULT_SETTINGS: Settings = {
   version: 1, system: false, quiet: { enabled: false, from: "22:00", to: "08:00" }, cooldown_min: 30, webhooks: [], jobs: {},
 };
 
-/**
- * notify 目录下的文件路径。目录与文件**逐级拒绝符号链接**:不能借一条链接把设置 / 收件箱读写到数据目录以外
- * (Codex 审计 2026-10-09 A2)。
- */
-function notifyPath(dataRoot: string, name: string): string {
-  const base = fs.existsSync(dataRoot) ? fs.realpathSync(dataRoot) : path.resolve(dataRoot);
-  const dir = path.join(base, "notify");
-  for (const p of [dir, path.join(dir, name)]) {
-    let st: fs.Stats | null = null;
-    try { st = fs.lstatSync(p); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
-    if (st?.isSymbolicLink()) throw new ServiceError("notify_path_symlink", "通知目录里有符号链接，已拒绝读写（不能借链接读写数据目录以外的文件）");
-  }
-  return path.join(dir, name);
-}
-const fileOf = (dataRoot: string, name: "settings" | "state" | "inbox") => notifyPath(dataRoot, `${name}.json`);
+const DB_FILE_NAME = "data.sqlite3";
+const STATE_KEY = "state";
+const TICK_LEASE_NAME = "notify_tick";
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 
-/** 通知文件读坏了:报错,**不能**当成默认值 —— 之后任何一次保存都会用默认值把原文件覆盖掉(A4) */
-const corrupt = (name: string): never => {
-  throw new ServiceError("notify_file_corrupt", `通知的 ${name}.json 读不出来（内容损坏或不是普通文件），为免覆盖原文件已停止读写；请修复或删除数据目录里的 notify/${name}.json 后重试`);
-};
-
-/** 读 notify 下的 JSON。不存在 = null;存在却读不出 / 解析不了 → 报错(不打开符号链接) */
-function readNotifyJson(dataRoot: string, name: "settings" | "state" | "inbox"): unknown {
-  const file = fileOf(dataRoot, name);
-  let fd: number;
-  try { fd = fs.openSync(file, fs.constants.O_RDONLY | NOFOLLOW_FLAG); } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return null;
-    return corrupt(name);
-  }
-  try {
-    if (!fs.fstatSync(fd).isFile()) return corrupt(name);
-    const parsed: unknown = JSON.parse(fs.readFileSync(fd, "utf8"));
-    // 文件里写着 null 不等于「没有文件」:当成没有,下一次保存就用默认值把它覆盖了(审计第二轮 A4)
-    return parsed === null ? corrupt(name) : parsed;
-  } catch (e) {
-    if (e instanceof ServiceError) throw e;
-    return corrupt(name);
-  } finally { fs.closeSync(fd); }
+/** 通知库路径的逐级安全检查由 db.openDb 统一完成（拒绝符号链接 / 非普通文件，0600 权限）。 */
+function dataBase(dataRoot: string): string {
+  try { return fs.realpathSync(dataRoot); } catch { return path.resolve(dataRoot); }
 }
 
-/** 读设置。没有文件 = 默认值;文件坏了**报错**(原文件里可能还有能救回来的机器人地址,不能让下一次保存覆盖掉) */
+function hasNotifyDb(dataRoot: string): boolean {
+  try { fs.lstatSync(path.join(dataBase(dataRoot), DB_FILE_NAME)); return true; }
+  catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return false;
+    throw e;
+  }
+}
+
+function mapNotifyDbError(error: unknown, where: string): never {
+  if (error instanceof ServiceError) throw error;
+  if (error instanceof DbError) {
+    if (error.code === "db_symlink" || error.code === "db_not_regular_file") {
+      throw new ServiceError("notify_path_symlink", "通知数据存储里有符号链接或非普通文件，已拒绝读写（不能借链接读写数据目录以外的文件）");
+    }
+    if (error.code === "db_busy") throw new ServiceError("notify_busy", `通知数据存储正被占用，请稍后重试（${where}）`);
+    throw new ServiceError("notify_file_corrupt", `通知数据库读不出来（${where}：${error.message}），为免覆盖原数据已停止读写；请修复或恢复数据目录里的 data.sqlite3 后重试`);
+  }
+  throw error;
+}
+
+function openNotifyDb(dataRoot: string): DatabaseSync {
+  try { return openDb(dataRoot); } catch (e) { mapNotifyDbError(e, "打开数据库"); }
+}
+
+function readNotifyDb(dataRoot: string): DatabaseSync | null {
+  if (!hasNotifyDb(dataRoot)) return null;
+  return openNotifyDb(dataRoot);
+}
+
+function withNotifyWriteDb<T>(dataRoot: string, fn: (db: DatabaseSync) => T): T {
+  const db = openNotifyDb(dataRoot);
+  try { return tx(db, () => fn(db)); } catch (e) { mapNotifyDbError(e, "写入通知数据"); }
+}
+
+/** 通知数据库里的记录读坏了:报错,**不能**当成默认值 —— 之后任何一次保存都会用默认值把原数据覆盖掉(A4) */
+const corrupt = (name: "settings" | "state" | "inbox"): never => {
+  const table = name === "settings" ? "notify_settings" : name === "state" ? "notify_state" : "inbox_messages";
+  throw new ServiceError("notify_file_corrupt", `通知的 ${name} 数据读不出来（数据库记录损坏或不是预期结构），为免覆盖原数据已停止读写；请修复或恢复数据目录 data.sqlite3 的 ${table} 记录后重试`);
+};
+
+/** 读设置。没有记录 = 默认值;记录坏了**报错**(原记录里可能还有能救回来的机器人地址,不能让下一次保存覆盖掉) */
 export function loadSettings(dataRoot: string): Settings {
-  const raw = readNotifyJson(dataRoot, "settings");
-  if (raw === null) return structuredClone(DEFAULT_SETTINGS);
+  const db = readNotifyDb(dataRoot);
+  if (!db) return structuredClone(DEFAULT_SETTINGS);
+  let row: Record<string, unknown> | undefined;
+  try { row = db.prepare("SELECT settings FROM notify_settings WHERE id = 1").get() as Record<string, unknown> | undefined; }
+  catch (e) { mapNotifyDbError(e, "读取设置"); }
+  if (!row) return structuredClone(DEFAULT_SETTINGS);
+  let raw: unknown;
+  try { raw = JSON.parse(String(row.settings ?? "")); } catch { return corrupt("settings"); }
   if (!isObj(raw)) return corrupt("settings");
   const quiet = isObj(raw.quiet) ? raw.quiet : {};
   // 🔴 机器人记录坏了(字段缺 / 类型错 / 地址不合规)也按文件损坏处理:以前悄悄滤掉,
@@ -232,27 +250,22 @@ export function loadSettings(dataRoot: string): Settings {
   };
 }
 
-/** 设置里有机器人地址 / 签名密钥:临时文件一创建就是仅当前用户可读,收紧后再换名,中间没有「谁都能读」的窗口 */
-async function saveSettings(dataRoot: string, s: Settings): Promise<void> {
-  const file = fileOf(dataRoot, "settings");
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-  try {
-    fs.writeFileSync(tmp, JSON.stringify(s, null, 2) + "\n", { flag: "wx", mode: 0o600 });
-    await restrictPrivateFileAsync(tmp);
-    fs.renameSync(tmp, file);
-  } catch (e) {
-    fs.rmSync(tmp, { force: true });
-    throw e;
-  }
+/** 设置里有机器人地址 / 签名密钥:写进主库 notify_settings(随主库 0600),敏感字段不落日志。 */
+export async function saveSettings(dataRoot: string, s: Settings): Promise<void> {
+  const text = JSON.stringify(s);
+  withNotifyWriteDb(dataRoot, (db) => {
+    db.prepare(
+      "INSERT INTO notify_settings (id, settings, updated_at) VALUES (1, ?, ?) " +
+        "ON CONFLICT(id) DO UPDATE SET settings = excluded.settings, updated_at = excluded.updated_at",
+    ).run(text, new Date().toISOString());
+  });
 }
 
-/** 运行状态只是去重 / 冷却用的记账:坏了按空状态重来(最多重推一次),不挡住调度。符号链接照样拒绝 */
-function loadState(dataRoot: string): State {
-  let raw: unknown = null;
-  try { raw = readNotifyJson(dataRoot, "state"); } catch (e) { if (!(e instanceof ServiceError && e.code === "notify_file_corrupt")) throw e; }
+const emptyState = (): State => ({ version: 1, jobs: {}, sent: {}, pushed: {} });
+
+function stateFromRaw(raw: unknown): State {
   const strMap = (v: unknown): Record<string, string> => (isObj(v) ? Object.fromEntries(Object.entries(v).filter(([, x]) => typeof x === "string")) as Record<string, string> : {});
-  if (!isObj(raw)) return { version: 1, jobs: {}, sent: {}, pushed: {} };
+  if (!isObj(raw)) return emptyState();
   const gate = isObj(raw.gate) && typeof raw.gate.day === "string" && typeof raw.gate.checked_at === "string"
     && ["open", "closed", "unavailable"].includes(String(raw.gate.status)) ? raw.gate as State["gate"] : undefined;
   return {
@@ -265,14 +278,61 @@ function loadState(dataRoot: string): State {
   };
 }
 
+function readStateFromDb(db: DatabaseSync): State {
+  let row: Record<string, unknown> | undefined;
+  try { row = db.prepare("SELECT value FROM notify_state WHERE key = ?").get(STATE_KEY) as Record<string, unknown> | undefined; }
+  catch (e) { mapNotifyDbError(e, "读取运行状态"); }
+  if (!row) return emptyState();
+  let raw: unknown;
+  try { raw = JSON.parse(String(row.value ?? "")); } catch { return emptyState(); }
+  return stateFromRaw(raw);
+}
+
+function writeStateDb(db: DatabaseSync, s: State): void {
+  db.prepare(
+    "INSERT INTO notify_state (key, value, updated_at) VALUES (?, ?, ?) " +
+      "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+  ).run(STATE_KEY, JSON.stringify(s), new Date().toISOString());
+}
+
+/** 运行状态只是去重 / 冷却用的记账:记录坏了按空状态重来(最多重推一次),不挡住调度。数据库层面的损坏仍然报错 */
+function loadState(dataRoot: string): State {
+  const db = readNotifyDb(dataRoot);
+  if (!db) return emptyState();
+  return readStateFromDb(db);
+}
+
+function readInboxFromDb(db: DatabaseSync): InboxItem[] {
+  let rows: Array<Record<string, unknown>>;
+  try {
+    rows = db.prepare("SELECT id, at, job, job_label, title, lines, link, kind, read FROM inbox_messages ORDER BY at DESC, rowid ASC").all() as Array<Record<string, unknown>>;
+  } catch (e) { mapNotifyDbError(e, "读取收件箱"); }
+  const items: InboxItem[] = [];
+  for (const row of rows) {
+    let lines: unknown;
+    try { lines = JSON.parse(String(row.lines ?? "")); } catch { return corrupt("inbox"); }
+    // 某一条结构坏了(比如 lines 被写成字符串,正文其实还在)也按损坏报错,不悄悄滤掉 ——
+    // 滤掉之后「全部标已读」一写回,这条就永久没了(审计第二轮 A4)
+    if (typeof row.id !== "string" || typeof row.title !== "string" || !Array.isArray(lines)) return corrupt("inbox");
+    items.push({
+      id: row.id,
+      at: String(row.at ?? ""),
+      job: String(row.job ?? ""),
+      job_label: String(row.job_label ?? ""),
+      title: row.title,
+      lines: lines as string[],
+      ...(typeof row.link === "string" ? { link: row.link } : {}),
+      read: Number(row.read) === 1,
+      kind: row.kind === "notice" ? "notice" : "message",
+    });
+  }
+  return items;
+}
+
 function loadInbox(dataRoot: string): InboxItem[] {
-  const raw = readNotifyJson(dataRoot, "inbox");
-  if (raw === null) return [];
-  const items = isObj(raw) && Array.isArray(raw.items) ? raw.items : corrupt("inbox");
-  // 某一条结构坏了(比如 lines 被写成字符串,正文其实还在)也按损坏报错,不悄悄滤掉 ——
-  // 滤掉之后「全部标已读」一写回,这条就永久没了(审计第二轮 A4)
-  if (!items.every((x) => isObj(x) && typeof x.id === "string" && typeof x.title === "string" && Array.isArray(x.lines))) return corrupt("inbox");
-  return items as InboxItem[];
+  const db = readNotifyDb(dataRoot);
+  if (!db) return [];
+  return readInboxFromDb(db);
 }
 
 /** 同一进程内的读改写一律排队,避免收件箱「标已读」和任务写入互相覆盖 */
@@ -283,21 +343,51 @@ function serial<T>(fn: () => T | Promise<T>): Promise<T> {
   return p;
 }
 
+function insertInboxDb(db: DatabaseSync, items: InboxItem[]): void {
+  if (!items.length) return;
+  const stmt = db.prepare(
+    "INSERT INTO inbox_messages (id, at, job, job_label, title, lines, link, kind, read) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+  );
+  // 顺序插入:同一批次 at 相同,读回按 (at DESC, rowid ASC) 保持批内顺序不变
+  for (const it of items) {
+    stmt.run(it.id, it.at, it.job, it.job_label, it.title, JSON.stringify(it.lines), it.link ?? null, it.kind, it.read ? 1 : 0);
+  }
+  db.prepare(
+    "DELETE FROM inbox_messages WHERE rowid IN (SELECT rowid FROM inbox_messages ORDER BY at DESC, rowid ASC LIMIT -1 OFFSET ?)",
+  ).run(INBOX_MAX);
+}
+
 function mutateState(dataRoot: string, fn: (s: State) => void): Promise<State> {
-  return serial(() => {
-    const s = loadState(dataRoot);
+  return serial(() => withNotifyWriteDb(dataRoot, (db) => {
+    const s = readStateFromDb(db);
     fn(s);
-    writeJson(fileOf(dataRoot, "state"), s);
+    writeStateDb(db, s);
     return s;
-  });
+  }));
+}
+
+/** state 更新与收件箱写入放进同一个事务（用于同一步既改任务状态又写说明的场景） */
+function mutateStateAndInbox(dataRoot: string, fn: (s: State) => InboxItem[]): Promise<State> {
+  return serial(() => withNotifyWriteDb(dataRoot, (db) => {
+    const s = readStateFromDb(db);
+    const items = fn(s);
+    writeStateDb(db, s);
+    insertInboxDb(db, items);
+    return s;
+  }));
 }
 
 function addInbox(dataRoot: string, items: InboxItem[]): Promise<void> {
   if (!items.length) return Promise.resolve();
-  return serial(() => {
-    const all = [...items, ...loadInbox(dataRoot)].slice(0, INBOX_MAX);
-    writeJson(fileOf(dataRoot, "inbox"), { version: 1, items: all });
-  });
+  return serial(() => { withNotifyWriteDb(dataRoot, (db) => { insertInboxDb(db, items); }); });
+}
+
+/** 测试用:清掉进程内的串行队列 / 运行中 / 调度中 / 门判断在途状态 */
+export function resetNotifyForTests(): void {
+  running.clear();
+  ticking.clear();
+  gateInflight.clear();
+  chain = Promise.resolve();
 }
 
 const newId = () => crypto.randomBytes(6).toString("hex");
@@ -631,9 +721,11 @@ async function runJob(ctx: ServiceContext, def: ScheduleDef, job: ScheduledJobDe
         note: manual ? `手动运行失败:${reason}` : giveUp ? `今天试了 ${n} 次都失败:${reason}` : `第 ${n} 次失败,10 分钟后重试:${reason}`,
         ...(manual ? {} : giveUp ? { last_day: day, attempt: { day, n } } : { attempt: { day, n, retry_after: new Date(now.getTime() + RETRY_AFTER_MS).toISOString() } }),
       };
-      await mutateState(ctx.dataRoot, (s) => { s.jobs[job.id] = next; });
+      const notice: InboxItem = { id: newId(), at: now.toISOString(), job: job.id, job_label: job.label, title: `「${job.label}」今天没跑成`, lines: [reason], read: false, kind: "notice" };
       if (!manual && giveUp) {
-        await addInbox(ctx.dataRoot, [{ id: newId(), at: now.toISOString(), job: job.id, job_label: job.label, title: `「${job.label}」今天没跑成`, lines: [reason], read: false, kind: "notice" }]);
+        await mutateStateAndInbox(ctx.dataRoot, (s) => { s.jobs[job.id] = next; return [notice]; });
+      } else {
+        await mutateState(ctx.dataRoot, (s) => { s.jobs[job.id] = next; });
       }
       if (manual) throw new ServiceError("job_failed", next.note!);
       return next;
@@ -677,26 +769,44 @@ function gateFor(ctx: ServiceContext, def: ScheduleDef, day: string, now: Date):
  * 每跑一个任务前 `touch` 一下:一拍里排了几个慢任务时,锁文件不会因为太久没动被另一个进程当成死锁清掉。
  */
 function tryLock(dataRoot: string, now: Date): { unlock: () => void; touch: () => void } | null {
-  const file = notifyPath(dataRoot, "tick.lock");
-  fs.mkdirSync(path.dirname(file), { recursive: true });
   const token = `${process.pid}:${newId()}`;
-  for (let i = 0; i < 2; i++) {
-    try {
-      fs.writeFileSync(file, token, { flag: "wx", mode: 0o600 });
-      const mine = () => { try { return fs.readFileSync(file, "utf8") === token; } catch { return false; } };
-      return {
-        unlock: () => { if (mine()) fs.rmSync(file, { force: true }); },
-        touch: () => { if (mine()) { try { const t = new Date(); fs.utimesSync(file, t, t); } catch { /* 已被清理 */ } } },
-      };
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-      // 上次进程异常退出留下的锁:超过一个任务超时 + 门判定超时的时长还在,就当它死了
-      const age = now.getTime() - fs.statSync(file).mtimeMs;
-      if (age < JOB_TIMEOUT_MS * 2 + GATE_TIMEOUT_MS) return null;
-      fs.rmSync(file, { force: true });
+  const ttlMs = JOB_TIMEOUT_MS * 2 + GATE_TIMEOUT_MS;
+  const acquired = withNotifyWriteDb(dataRoot, (db) => {
+    const row = db.prepare("SELECT owner, expires_at FROM leases WHERE name = ?").get(TICK_LEASE_NAME) as { owner?: unknown; expires_at?: unknown } | undefined;
+    if (row) {
+      // 上次进程异常退出留下的租约:超过一个任务超时 + 门判定超时的时长还在,就当它死了
+      const expiresAt = Date.parse(String(row.expires_at ?? ""));
+      if (Number.isFinite(expiresAt) && expiresAt > now.getTime()) return false;
+      db.prepare("DELETE FROM leases WHERE name = ? AND owner = ?").run(TICK_LEASE_NAME, String(row.owner ?? ""));
     }
-  }
-  return null;
+    db.prepare("INSERT INTO leases (name, owner, expires_at) VALUES (?, ?, ?)").run(
+      TICK_LEASE_NAME, token, new Date(now.getTime() + ttlMs).toISOString(),
+    );
+    return true;
+  });
+  if (!acquired) return null;
+  const mine = (db: DatabaseSync) => {
+    const row = db.prepare("SELECT owner FROM leases WHERE name = ?").get(TICK_LEASE_NAME) as { owner?: unknown } | undefined;
+    return !!row && String(row.owner) === token;
+  };
+  return {
+    // 只释放自己的租约:owner 匹配才删
+    unlock: () => {
+      try { withNotifyWriteDb(dataRoot, (db) => { db.prepare("DELETE FROM leases WHERE name = ? AND owner = ?").run(TICK_LEASE_NAME, token); }); }
+      catch { /* 已被清理 */ }
+    },
+    // 每跑一个任务前续租,慢任务不会让租约过期被另一个进程当成死锁
+    touch: () => {
+      try {
+        withNotifyWriteDb(dataRoot, (db) => {
+          if (!mine(db)) return;
+          db.prepare("UPDATE leases SET expires_at = ? WHERE name = ? AND owner = ?").run(
+            new Date(Date.now() + ttlMs).toISOString(), TICK_LEASE_NAME, token,
+          );
+        });
+      } catch { /* 已被清理 */ }
+    },
+  };
 }
 
 export interface TickReport { day: string; hm: string; due: string[]; gate?: GateResult; ran: { id: string; status: string; note?: string }[]; skipped?: string; beat?: string }
@@ -740,15 +850,13 @@ export async function tick(ctx: ServiceContext, opts: { now?: Date; clock?: () =
     const gate = await gateFor(ctx, def, day, now);
     report.gate = gate;
     if (gate.status === "unavailable") {
-      const fresh = loadState(ctx.dataRoot);
-      await mutateState(ctx.dataRoot, (s) => {
+      await mutateStateAndInbox(ctx.dataRoot, (s) => {
+        const firstNotice = s.gate_notice_day !== day;
         for (const j of due) s.jobs[j.id] = { ...(s.jobs[j.id] ?? {}), status: "blocked", note: `今天还没运行:${gate.reason}(15 分钟后再试)` };
         s.gate_notice_day = day;
+        return firstNotice ? [{ id: newId(), at: now.toISOString(), job: "", job_label: "定时任务", title: "今天的定时任务暂时没运行",
+          lines: [gate.reason, "判断不了今天该不该运行时不运行,15 分钟后会再试一次;一直取不到就整天不推。"], read: false, kind: "notice" as const }] : [];
       });
-      if (fresh.gate_notice_day !== day) {
-        await addInbox(ctx.dataRoot, [{ id: newId(), at: now.toISOString(), job: "", job_label: "定时任务", title: "今天的定时任务暂时没运行",
-          lines: [gate.reason, "判断不了今天该不该运行时不运行,15 分钟后会再试一次;一直取不到就整天不推。"], read: false, kind: "notice" }]);
-      }
       for (const j of due) report.ran.push({ id: j.id, status: "blocked", note: gate.reason });
       return report;
     }
@@ -949,15 +1057,19 @@ export async function notifyAction(ctx: ServiceContext, action: string, body: un
     case "inbox/read": {
       onlyKeys(b, ["ids", "all"]);
       const ids = b.all === true ? null : Array.isArray(b.ids) && b.ids.every((x) => typeof x === "string") ? new Set(b.ids as string[]) : bad("要么 all:true,要么给 ids");
-      await serial(() => {
-        const items = loadInbox(ctx.dataRoot).map((x) => (ids === null || ids.has(x.id) ? { ...x, read: true } : x));
-        writeJson(fileOf(ctx.dataRoot, "inbox"), { version: 1, items });
-      });
+      await serial(() => withNotifyWriteDb(ctx.dataRoot, (db) => {
+        readInboxFromDb(db);  // 先完整校验,坏记录报错且不覆盖
+        if (ids === null) db.prepare("UPDATE inbox_messages SET read = 1").run();
+        else {
+          const stmt = db.prepare("UPDATE inbox_messages SET read = 1 WHERE id = ?");
+          for (const id of ids) stmt.run(id);
+        }
+      }));
       return notifyOverview(ctx, { def });
     }
     case "inbox/clear": {
       onlyKeys(b, []);
-      await serial(() => writeJson(fileOf(ctx.dataRoot, "inbox"), { version: 1, items: [] }));
+      await serial(() => withNotifyWriteDb(ctx.dataRoot, (db) => { db.prepare("DELETE FROM inbox_messages").run(); }));
       return notifyOverview(ctx, { def });
     }
     default:

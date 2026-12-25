@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import "../src/finance/register_tasks.ts";
@@ -15,6 +15,9 @@ import { mean, median, pyRound, sum } from "../src/finance/journal/num.ts";
 import { buildRows, type JournalRow, type Tag } from "../src/finance/journal/rows.ts";
 import { bucketStats, journalStats } from "../src/finance/journal/stats.ts";
 import { journalAct, journalView, type JournalView } from "../src/finance/journal/view.ts";
+import { cleanupDataRoot, resetStorage, updateLedgerRecord } from "./helpers/storage.ts";
+
+after(() => resetStorage());
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 let n = 0;
@@ -280,7 +283,7 @@ test("分组统计:胜率不算持平、全持平给 null;补记只进 %;持有�
 function withRoot(fn: (ctx: ServiceContext) => Promise<void>) {
   return async () => {
     const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), "vra-journal-"));
-    try { await fn({ repoRoot: REPO, dataRoot, python: "false", node: process.execPath }); } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
+    try { await fn({ repoRoot: REPO, dataRoot, python: "false", node: process.execPath }); } finally { cleanupDataRoot(dataRoot); }
   };
 }
 const NOW = new Date("2026-10-09T06:00:00Z"); // 北京时间 14:00
@@ -433,11 +436,9 @@ test("设置:费率四项一起存或一起改回默认;规矩可以只改一项
   assert.equal(v.settings.rules.max_positions, 3);
   assert.equal(v.settings.equity_base, null);
 
-  // 手改文件留下半套费率:不出数、明说,编辑框拿得到原样设置;存一套完整的就修好
-  const file = path.join(ctx.dataRoot, "ledger", "journal_settings.json");
-  const doc = JSON.parse(fs.readFileSync(file, "utf8"));
-  doc.records[0].commission_rate = 0.0003;
-  fs.writeFileSync(file, JSON.stringify(doc));
+  // 手改数据库留下半套费率:不出数、明说,编辑框拿得到原样设置;存一套完整的就修好
+  const settingsId = ledgerList(ctx, "journal_settings").journal_settings![0]!.id;
+  updateLedgerRecord(ctx.dataRoot, "journal_settings", settingsId, (r) => { r.commission_rate = 0.0003; });
   const broken = await view(ctx);
   assert.equal(broken.available, false);
   assert.match((broken as { reason: string }).reason, /四项都填/);

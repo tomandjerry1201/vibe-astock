@@ -14,6 +14,7 @@
  */
 import { localClock } from "../../notify.ts";
 import { fetchEndpoint, type ServiceContext } from "../../service.ts";
+import { readHistoryDaily, readHistoryPools, type HistoryDailyResult } from "../history_derived.ts";
 import { readRawDoc } from "../candidates.ts";
 import { UNCLASSIFIED, parsePool, type ZtStock } from "../review_tiers.ts";
 import { SCHEDULE_TZ, failedNote, pool } from "../schedule.ts";
@@ -130,47 +131,152 @@ function readPool(ctx: ServiceContext, r: { envelope: unknown; out_dir: string }
   return { failed: null, doc, lost: Boolean(ref) && doc === null };
 }
 
-async function poolOf(ctx: ServiceContext, endpoint: "em_zt_pool" | "em_zb_pool", day: string, oldest: string, signal: AbortSignal): Promise<{ stocks: ZtStock[] | null; note: string }> {
+const HISTORY_BASE_NOTE = "archive-derived，历史回补(本地历史库)";
+const HISTORY_FALLBACK_NOTE = "实时取数没取到，回退本地历史库(archive-derived)";
+const HISTORY_UNCOVERED_HINT = "本地历史库未覆盖该日";
+const joinNote = (...parts: string[]) => parts.filter(Boolean).join("; ");
+
+interface HistoryPoolChoice {
+  covered: boolean;
+  stocks: ZtStock[] | null;
+  note: string;
+  detail: string;
+  uncoveredHint: string;
+}
+
+/** 历史派生包里的当日涨停池 / 炸板池(只读);未收录时给缺口说明提示,由调用方决定是否回落原路径 */
+function poolFromHistory(ctx: ServiceContext, endpoint: "em_zt_pool" | "em_zb_pool", day: string): HistoryPoolChoice {
+  const h = readHistoryPools(ctx.dataRoot, day);
+  const uncoveredHint = !h.available && h.reason === "该日无历史涨停池记录" ? HISTORY_UNCOVERED_HINT : "";
+  if (!h.available || !h.zt) {
+    return { covered: false, stocks: null, note: h.note || "", detail: "", uncoveredHint };
+  }
+  if (endpoint === "em_zt_pool") {
+    return { covered: true, stocks: h.zt, note: HISTORY_BASE_NOTE, detail: "", uncoveredHint: "" };
+  }
+  if (h.zb) {
+    const detail = h.zb_source === "tdx_zb_daily" ? h.note : "";
+    return { covered: true, stocks: h.zb, note: joinNote(HISTORY_BASE_NOTE, detail), detail, uncoveredHint: "" };
+  }
+  // 历史库明确覆盖该日但没有炸板池记录:按现有「空池=没取到」规则处理,不伪装成空池
+  const detail = h.note || "炸板池为空或未收录";
+  return { covered: true, stocks: null, note: joinNote(HISTORY_BASE_NOTE, detail), detail, uncoveredHint: "" };
+}
+
+async function poolOf(ctx: ServiceContext, endpoint: "em_zt_pool" | "em_zb_pool", day: string, oldest: string, signal: AbortSignal): Promise<{ stocks: ZtStock[] | null; note: string; archive?: boolean }> {
+  const historical = day < oldest;
+  let uncoveredHint = "";
+  if (historical) {
+    const h = poolFromHistory(ctx, endpoint, day);
+    if (h.covered) return { stocks: h.stocks, note: h.note, archive: true };
+    uncoveredHint = h.uncoveredHint;
+  }
+  const withHint = (note: string) => joinNote(note, uncoveredHint);
+  const fallback = (): { stocks: ZtStock[]; note: string; archive: true } | null => {
+    if (historical) return null;
+    const h = poolFromHistory(ctx, endpoint, day);
+    if (!h.covered || !h.stocks) return null;
+    return { stocks: h.stocks, note: joinNote(HISTORY_FALLBACK_NOTE, h.detail), archive: true };
+  };
   try {
     const args = { date: day.replaceAll("-", "") };
     let r = await fetchEndpoint(ctx, { endpoint, args, consistency: consistencyFor(day, oldest, false), signal });
     if (r.cached && !afterClose(r.fetched_at, day)) {
       // 缓存的是那天收盘前的池子:保留期内重取;超出保留期取不回来,只能算没取到
-      if (day < oldest) return { stocks: null, note: "本机只存了那天盘中的池子" };
+      if (day < oldest) return { stocks: null, note: withHint("本机只存了那天盘中的池子") };
       r = await fetchEndpoint(ctx, { endpoint, args, consistency: { mode: "fresh" }, signal });
     }
     let got = readPool(ctx, r);
     if (r.cached && got.lost) {
       // 快照还在、落盘的全表没了(数据目录搬过或清理过):保留期内重取,超出说清楚,不当成空池
-      if (day < oldest) return { stocks: null, note: "本机缓存的池子全表不见了" };
+      if (day < oldest) return { stocks: null, note: withHint("本机缓存的池子全表不见了") };
       r = await fetchEndpoint(ctx, { endpoint, args, consistency: { mode: "fresh" }, signal });
       got = readPool(ctx, r);
     }
-    if (got.failed !== null) return { stocks: null, note: got.failed || "没取到" };
-    if (got.lost) return { stocks: null, note: "池子全表的文件读不到" };
+    if (got.failed !== null) {
+      const fb = fallback();
+      if (fb) return fb;
+      return { stocks: null, note: withHint(got.failed || "没取到") };
+    }
+    if (got.lost) {
+      const fb = fallback();
+      if (fb) return fb;
+      return { stocks: null, note: withHint("池子全表的文件读不到") };
+    }
     const stocks = parsePool(got.doc);
     // 东财超过保留期或日期不对时回空池、不报错:空池一律按没取到
-    if (!stocks?.length) return { stocks: null, note: "池是空的(超过东财保留期或不是交易日时如此)" };
+    if (!stocks?.length) {
+      const fb = fallback();
+      if (fb) return fb;
+      return { stocks: null, note: withHint("池是空的(超过东财保留期或不是交易日时如此)") };
+    }
     return { stocks, note: "" };
   } catch (e) {
     if (signal.aborted) throw e;
-    return { stocks: null, note: noteOf(e) };
+    const fb = fallback();
+    if (fb) return fb;
+    return { stocks: null, note: withHint(noteOf(e)) };
   }
 }
 
-async function emotionOf(ctx: ServiceContext, day: string, oldest: string, signal: AbortSignal): Promise<{ score: number | null; money_effect: number | null; note: string }> {
+function historyDailyUncovered(h: HistoryDailyResult): string {
+  return !h.available && typeof h.reason === "string" && h.reason.startsWith("历史派生库未覆盖")
+    ? HISTORY_UNCOVERED_HINT
+    : "";
+}
+
+function emotionFromHistory(h: HistoryDailyResult, fallback: boolean): { score: number | null; money_effect: number | null; note: string; archive: true } {
+  const env = h.envelope;
+  const base = fallback ? HISTORY_FALLBACK_NOTE : HISTORY_BASE_NOTE;
+  if (env?.extra?.settled === false) {
+    return { score: null, money_effect: null, note: joinNote(base, "读数是那天收盘前的"), archive: true };
+  }
+  const v = valuesOf(env);
+  const score = entryScore(v);
+  const envNote = typeof env?.extra?.note === "string" ? env.extra.note.trim() : "";
+  const note = score === null
+    ? joinNote(base, "情绪读数缺涨停家数、最高连板、炸板率中的一项", envNote)
+    : joinNote(base, envNote);
+  return { score, money_effect: v.money_effect ?? null, note, archive: true };
+}
+
+async function emotionOf(ctx: ServiceContext, day: string, oldest: string, signal: AbortSignal): Promise<{ score: number | null; money_effect: number | null; note: string; archive?: boolean }> {
+  const historical = day < oldest;
+  let uncoveredHint = "";
+  if (historical) {
+    const h = readHistoryDaily(ctx.dataRoot, day);
+    if (h.available && h.envelope) return emotionFromHistory(h, false);
+    uncoveredHint = historyDailyUncovered(h);
+  }
+  const withHint = (note: string) => joinNote(note, uncoveredHint);
+  const fallback = () => {
+    if (historical) return null;
+    const h = readHistoryDaily(ctx.dataRoot, day);
+    if (!h.available || !h.envelope) return null;
+    return emotionFromHistory(h, true);
+  };
   try {
     const r = await fetchEndpoint(ctx, { endpoint: "cn_shortline_daily", args: { date: day }, consistency: consistencyFor(day, oldest, false), signal });
     // ⚠️ 端点自己的说明(settled)在 extra 里
     const env = r.envelope as { status?: string; extra?: { settled?: unknown } };
-    if (env?.status === "failed") return { score: null, money_effect: null, note: failedNote(env) || "没取到" };
-    if (env?.extra?.settled === false) return { score: null, money_effect: null, note: "读数是那天收盘前的" };
+    if (env?.status === "failed") {
+      const fb = fallback();
+      if (fb) return fb;
+      return { score: null, money_effect: null, note: withHint(failedNote(env) || "没取到") };
+    }
+    if (env?.extra?.settled === false) return { score: null, money_effect: null, note: withHint("读数是那天收盘前的") };
     const v = valuesOf(env);
     const score = entryScore(v);
-    return { score, money_effect: v.money_effect ?? null, note: score === null ? "情绪读数缺涨停家数、最高连板、炸板率中的一项" : "" };
+    if (score === null) {
+      const fb = fallback();
+      if (fb) return fb;
+    }
+    return { score, money_effect: v.money_effect ?? null, note: withHint(score === null ? "情绪读数缺涨停家数、最高连板、炸板率中的一项" : "") };
   } catch (e) {
     if (signal.aborted) throw e;
-    return { score: null, money_effect: null, note: noteOf(e) };
+    const fb = fallback();
+    if (fb) return fb;
+    return { score: null, money_effect: null, note: withHint(noteOf(e)) };
   }
 }
 
@@ -195,8 +301,8 @@ export async function journalEnvironment(ctx: ServiceContext, _query: Record<str
     const emo = await emotionOf(ctx, day, oldest, signal);
     const zt = await poolOf(ctx, "em_zt_pool", day, oldest, signal);
     // 涨停池没取到,板位整天都是「没取到」,炸板池不必再取(少一次东财请求)
-    const zb = zt.stocks ? await poolOf(ctx, "em_zb_pool", day, oldest, signal) : { stocks: null, note: "" };
-    return { day, env: { score: emo.score, money_effect: emo.money_effect, emotion_note: emo.note, zt: zt.stocks, zb: zb.stocks, pool_note: zt.note } satisfies DayEnv, zbNote: zb.note };
+    const zb = zt.stocks ? await poolOf(ctx, "em_zb_pool", day, oldest, signal) : { stocks: null, note: "", archive: false };
+    return { day, env: { score: emo.score, money_effect: emo.money_effect, emotion_note: emo.note, zt: zt.stocks, zb: zb.stocks, pool_note: zt.note } satisfies DayEnv, zbNote: zb.note, archive: Boolean(emo.archive || zt.archive || zb.archive) };
   });
   const days = new Map(fetched.map((f) => [f.day, f.env] as const));
   const c = computeEnvironment(rows, days);
@@ -206,12 +312,14 @@ export async function journalEnvironment(ctx: ServiceContext, _query: Record<str
   if (c.regime_cuts.low === null) gaps.push(`取到情绪读数的交易日只有 ${c.scored_days} 天,不足 ${MIN_REGIME_DAYS} 天,不分强中弱`);
   gaps.push(...gapLines(fetched.filter((f) => !f.env.zt).map((f) => ({ day: f.day, note: f.env.pool_note })), "涨停池"));
   gaps.push(...gapLines(fetched.filter((f) => f.env.zt && !f.env.zb).map((f) => ({ day: f.day, note: f.zbNote })), "炸板池"));
+  const baseSource = "东财涨停池 / 炸板池(em_zt_pool / em_zb_pool)+ 每日情绪读数(cn_shortline_daily);东财只留约一个月,更早的日子只读本机缓存";
+  const usedHistory = fetched.some((f) => f.archive);
   return {
     available: true as const,
     ...c,
     days: dates.length,
     gaps,
     note: "按入场那天的市场环境分组。情绪强中弱是你交易过的这些日子之间相对比较(情绪分 = 涨停家数 × (1 + 最高连板) × (1 − 炸板率),同涨停样本统计);当时板位看入场那天收盘时这只票在不在涨停池、炸板池里。这是你自己的行为统计,不是对市场的预测。",
-    source: "东财涨停池 / 炸板池(em_zt_pool / em_zb_pool)+ 每日情绪读数(cn_shortline_daily);东财只留约一个月,更早的日子只读本机缓存",
+    source: usedHistory ? `${baseSource};历史日期来自本地历史库(archive-derived)` : baseSource,
   };
 }

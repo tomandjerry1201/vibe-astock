@@ -689,7 +689,7 @@ async function resolveLegacyPosition(action: "adopt" | "discard", id: string, me
   return assemble(r.view, r.result, false);
 }
 
-/** 从表格导入:后端一次写进去(要么全写、要么全不写,先备份),回新的持仓数据和这次导入了几笔、备份在哪 */
+/** 从表格导入:后端一次写进去(要么全写、要么全不写,先在本机数据库留备份),回新的持仓数据和这次导入了几笔、备份标识 */
 async function importTradesTo(rows: Record<string, unknown>[], method: CostMethod): Promise<{ data: PortfolioData; imported: { backup: string; imported: number } }> {
   const r = await backend.holdingsImport(rows, method);
   const imported = { backup: r.imported.backup, imported: r.imported.imported };
@@ -697,9 +697,14 @@ async function importTradesTo(rows: Record<string, unknown>[], method: CostMetho
     return { data: await assemble(r.view, null, false), imported };
   } catch (e) {
     // 已经写进台账：和「记一笔」一样报 SAVED_REFRESH_FAILED，调用方清掉这份表格，别让人再导一次记成两笔（审计第三轮 C1）
-    throw new ApiError(`已经导入 ${imported.imported} 笔（导入前的备份在数据目录的 ${imported.backup}），但重新读取持仓失败（${e instanceof Error ? e.message : String(e)}）。点「刷新」再读一次就行，不要再导入一次`,
+    throw new ApiError(`已经导入 ${imported.imported} 笔（导入前的备份标识为 ${imported.backup}），但重新读取持仓失败（${e instanceof Error ? e.message : String(e)}）。点「刷新」再读一次就行，不要再导入一次`,
       e instanceof ApiError ? e.status : 0, SAVED_REFRESH_FAILED);
   }
+}
+
+/** 交割单分片导入后:把最后一次 `holdingsImport` 返回的 view 组装成页面用的持仓数据(不再重读台账) */
+export async function portfolioFromHoldingsView(view: HoldingsView): Promise<PortfolioData> {
+  return assemble(view, null, false);
 }
 
 /* ---------- 指数（每日复盘、首页顶上那一条共用） ---------- */

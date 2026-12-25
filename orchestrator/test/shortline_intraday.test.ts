@@ -2,18 +2,21 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 
 import "../src/finance/register.ts";
 import "../src/finance/register_tasks.ts";
 import {
-  MAX_TRIES, captureSnapshot, cohortStats, dayDir, intradayBeat, loadDay, quotesOf, readStatus, shortlineIntraday, shortlineIntradayAct,
-  slotDue, timingProblem, validWindow, windowEnd, type LadderStock, type Snapshot,
+  MAX_TRIES, captureSnapshot, cohortStats, dayDir, intradayBeat, loadDay, quotesOf, readStatus, resetIntradayForTests,
+  shortlineIntraday, shortlineIntradayAct, slotDue, snapshotExists, timingProblem, validWindow, windowEnd, writeNewJson, type LadderStock, type Snapshot,
 } from "../src/finance/shortline/intraday.ts";
 import { shortlineCloseFetch } from "../src/finance/shortline/close_fetch.ts";
 import type { GateResult, JobContext } from "../src/notify.ts";
 import { ServiceError, ledgerInsertMany, type ServiceContext } from "../src/service.ts";
 import { listViews } from "../src/views.ts";
+import { cleanupDataRoot, execSql, execSqlUnchecked, resetStorage, testDb } from "./helpers/storage.ts";
+
+after(() => { resetStorage(); resetIntradayForTests(); });
 
 const DAY = "2026-10-12";             // 周一
 const PREV = "2026-10-09";
@@ -23,7 +26,7 @@ const signal = new AbortController().signal;
 function tmpCtx(): ServiceContext {
   return { repoRoot: process.cwd(), dataRoot: fs.mkdtempSync(path.join(os.tmpdir(), "vra-intraday-")), python: "python3", node: process.execPath };
 }
-const clean = (ctx: ServiceContext) => fs.rmSync(ctx.dataRoot, { recursive: true, force: true });
+const clean = (ctx: ServiceContext) => { cleanupDataRoot(ctx.dataRoot); resetIntradayForTests(); };
 
 const LADDER: LadderStock[] = [
   { code: "600825", name: "新华传媒", boards: 4, sector: "出版" },
@@ -159,7 +162,31 @@ test("存不了的情形一律不写文件:过了窗口 / 今天没开市 / 行�
     r = await captureSnapshot(ctx, "14:00", signal, { fetch: f.fetch, clock: clockSeq("14:00") });
     assert.match((r as { reason: string }).reason, /昨日梯队没取到\(连不上\)/);
 
-    assert.equal(fs.existsSync(dayDir(ctx.dataRoot, DAY)), false);
+    assert.equal(snapshotExists(ctx.dataRoot, DAY, "09:25"), false);
+    assert.equal(fs.existsSync(dayDir(ctx.dataRoot, DAY)), false, "失败时不写旧格式目录");
+  } finally { clean(ctx); }
+});
+
+test("writeNewJson(旧逻辑路径) / snapshotExists:映射到主库,只建不覆盖;非法路径/形状报错", () => {
+  const ctx = tmpCtx();
+  try {
+    const root = ctx.dataRoot;
+    assert.equal(snapshotExists(root, DAY, "10:00"), false);
+    const obj = {
+      schema: 1, date: DAY, slot: "10:00", captured_at: sh("10:01").toISOString(), clock: "10:01:00", drift_minutes: 1,
+      basis: "latest", prev_date: PREV, cohort: { median: 1 }, gaps: [],
+    } as unknown as Snapshot;
+    const file = path.join(dayDir(root, DAY), "1000.json");
+    assert.equal(writeNewJson(file, obj), true);
+    assert.equal(snapshotExists(root, DAY, "10:00"), true);
+    assert.equal(writeNewJson(file, { ...obj, gaps: ["覆盖"] }), false);
+    assert.deepEqual(loadDay(root, DAY).snapshots[0]!.gaps, [], "同名快照不被覆盖");
+    assert.throws(() => writeNewJson(path.join(root, "x.json"), obj), /路径不合法/);
+    assert.throws(() => writeNewJson(path.join(root, "shortline", "intraday", DAY, "9999.json"), obj), /路径不合法/);
+    const circular: Record<string, unknown> = {}; circular.self = circular;
+    assert.throws(() => writeNewJson(path.join(dayDir(root, DAY), "1100.json"), circular));
+    assert.throws(() => writeNewJson(path.join(dayDir(root, DAY), "1100.json"), undefined), /无法序列化/);
+    assert.equal(snapshotExists(root, DAY, "11:00"), false);
   } finally { clean(ctx); }
 });
 
@@ -217,19 +244,20 @@ test("每拍钩子:不在窗口不动;休市只记一次不再试;失败按分�
   } finally { clean(ctx); }
 });
 
-test("读回时不认不是当场存的快照:原件保留、写进提示", async () => {
+test("读回时不认不是当场存的快照:记录保留、写进提示", async () => {
   const ctx = tmpCtx();
   try {
     const f = fakeFetch({ tx_quotes_batch: quoteEnv({ "600825": { change_pct: 2, quote_time: "20261012100003" } }) });
     await captureSnapshot(ctx, "10:00", signal, { fetch: f.fetch, clock: clockSeq("10:00") });
-    const file = path.join(dayDir(ctx.dataRoot, DAY), "1000.json");
-    const s = JSON.parse(fs.readFileSync(file, "utf8"));
-    fs.writeFileSync(file, JSON.stringify({ ...s, clock: "10:30:00" }));
+    const db = testDb(ctx.dataRoot);
+    const row = db.prepare("SELECT payload FROM intraday_snapshots WHERE day = ? AND slot = ?").get(DAY, "10:00") as { payload: string };
+    const s = JSON.parse(row.payload);
+    execSql(ctx.dataRoot, "UPDATE intraday_snapshots SET payload = ? WHERE day = ? AND slot = ?", [JSON.stringify({ ...s, clock: "10:30:00" }), DAY, "10:00"]);
     const day = loadDay(ctx.dataRoot, DAY);
     assert.equal(day.snapshots.length, 0);
     assert.match(day.warnings[0]!, /10:00 的快照不是这个时点当场存的/);
-    assert.ok(fs.existsSync(file), "原件不删");
-    fs.writeFileSync(path.join(dayDir(ctx.dataRoot, DAY), "0925.json"), "{坏");
+    assert.equal(snapshotExists(ctx.dataRoot, DAY, "10:00"), true, "原记录不删");
+    execSqlUnchecked(ctx.dataRoot, "INSERT INTO intraday_snapshots (day, slot, fetched_at, payload) VALUES (?, ?, ?, ?)", [DAY, "09:25", new Date().toISOString(), "{坏"]);
     assert.match(loadDay(ctx.dataRoot, DAY).warnings.join(), /09:25 的快照读不出来/);
   } finally { clean(ctx); }
 });
@@ -356,23 +384,24 @@ test("🔴 同一个时点同时存:只取一次数;先存的那张不被换掉;
 
     // 取数期间,另一个进程先把 10:00 那张存上了:不覆盖,报已存,状态不由这边记
     hold = new Promise<void>((r) => { release = r; });
-    const file = path.join(dayDir(ctx.dataRoot, DAY), "1000.json");
     const p3 = shortlineIntradayAct(ctx, { action: "capture" }, signal, { fetch: slow, clock: clockSeq("10:01") });
     await new Promise((r) => setTimeout(r, 20));
-    fs.writeFileSync(file, "先存的那张");
+    assert.equal(writeNewJson(path.join(dayDir(ctx.dataRoot, DAY), "1000.json"), "先存的那张"), true);
     release();
     assert.deepEqual(await p3, { slot: "10:00", ok: true, already: true, reason: null });
-    assert.equal(fs.readFileSync(file, "utf8"), "先存的那张");
+    const db = testDb(ctx.dataRoot);
+    assert.equal((db.prepare("SELECT payload FROM intraday_snapshots WHERE day = ? AND slot = ?").get(DAY, "10:00") as { payload: string }).payload, JSON.stringify("先存的那张"));
     assert.equal(readStatus(ctx.dataRoot, DAY)["10:00"], undefined);
     // 定时任务同样:别处先存上了就不记「失败」(不然下一拍还会再试)
     hold = new Promise<void>((r) => { release = r; });
     const b2 = intradayBeat({ ctx, signal, gate: async () => ({ status: "open" }) }, { fetch: slow, clock: clockSeq("11:31") });
     await new Promise((r) => setTimeout(r, 20));
-    fs.writeFileSync(path.join(dayDir(ctx.dataRoot, DAY), "1130.json"), "先存的那张");
+    assert.equal(writeNewJson(path.join(dayDir(ctx.dataRoot, DAY), "1130.json"), "先存的那张"), true);
     release();
     await b2;
     assert.equal(readStatus(ctx.dataRoot, DAY)["11:30"], undefined);
-    assert.deepEqual(fs.readdirSync(dayDir(ctx.dataRoot, DAY)).filter((n) => n.endsWith(".part")), [], "临时文件都清掉了");
+    assert.deepEqual(fs.readdirSync(ctx.dataRoot).filter((n) => n.endsWith(".part")), [], "不产生临时文件");
+    assert.equal((db.prepare("SELECT COUNT(*) AS n FROM intraday_snapshots WHERE day = ?").get(DAY) as { n: number }).n, 3);
   } finally { clean(ctx); }
 });
 

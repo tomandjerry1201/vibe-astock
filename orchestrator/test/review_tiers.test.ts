@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import "../src/finance/register.ts";
@@ -11,9 +11,12 @@ import { complianceGate } from "../src/gate.ts";
 import { detectPython } from "../src/init.ts";
 import { ServiceError, type ServiceContext } from "../src/service.ts";
 import { listViews } from "../src/views.ts";
-import { SNAPSHOT_SCHEMA, snapshotKey } from "../src/snapshot.ts";
+import { snapshotKey } from "../src/snapshot.ts";
 import { TIERS, TIERS_SOURCE, buildTiers, parsePool, parseReasons, reviewTiers, sealTime, tierOf, type ZtStock } from "../src/finance/review_tiers.ts";
 import { TIERS as UI_TIERS } from "../../desktop/src/verticals/finance/lib/reviewTiers.ts";
+import { cleanupDataRoot, resetStorage, seedSnapshot } from "./helpers/storage.ts";
+
+after(() => resetStorage());
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const PY = process.env.VRA_PYTHON ?? detectPython(REPO) ?? detectPython(path.join(REPO, "..")) ?? "python3";
@@ -159,7 +162,7 @@ const run = (ctx: ServiceContext, query: Record<string, string>, now: string) =>
 const zt = (c: string, hybk: string, lbc = 1, n = `股${c}`): Row => ({ c, n, hybk, lbc });
 const many = (prefix: string, hybk: string, k: number) => Array.from({ length: k }, (_, i) => zt(`${prefix}${String(i).padStart(2, "0")}`, hybk));
 const eps = (calls: Call[], ep: string) => calls.filter((c) => c.ep === ep);
-const cleanup = (ctx: ServiceContext) => fs.rmSync(ctx.repoRoot, { recursive: true, force: true });
+const cleanup = (ctx: ServiceContext) => { cleanupDataRoot(ctx.dataRoot); fs.rmSync(ctx.repoRoot, { recursive: true, force: true }); };
 
 test("视图已注册;日期必须是真实的 YYYY-MM-DD,refresh 只认 1", async () => {
   assert.ok(listViews().some((v) => v.id === "review_tiers" && v.label === "涨停分档"));
@@ -255,8 +258,7 @@ test("过去的日子:缓存是那天北京时间 15:05 以后取的照用,之�
       fs.writeFileSync(path.join(ctx.dataRoot, "mcp", "default", name), JSON.stringify(doc));
       const key = snapshotKey(endpoint, "", args);
       const payload = { envelope: { status: "ok", evidence: [{ field: "n", value: 1, raw_ref: name }] }, exit_code: 0, out_dir: "mcp/default", duration_ms: 1, stderr_tail: "", cached: false, fetched_at: at };
-      fs.mkdirSync(path.join(ctx.dataRoot, "snapshots"), { recursive: true });
-      fs.writeFileSync(path.join(ctx.dataRoot, "snapshots", `${key}.json`), JSON.stringify({ schema: SNAPSHOT_SCHEMA, key, endpoint, symbol: "", fetched_at: at, payload }));
+      seedSnapshot(ctx.dataRoot, { key, endpoint, symbol: "", fetched_at: at, payload });
     };
     const poolDoc = (rows: Row[]) => ({ data: { pool: rows } });
     put("em_zt_pool", { date: "20300109" }, "2030-01-09T06:00:00.000Z", poolDoc(many("6001", "半导体", 2)));   // 14:00,池还没定

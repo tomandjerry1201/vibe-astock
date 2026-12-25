@@ -126,7 +126,6 @@ test("界面:导入面板挂在「记一笔」下面;本机解析不走 AI;数�
   assert.ok(page.indexOf("<TradeCsvImport") > page.indexOf(">记一笔</h3>"), "放在记一笔下面");
   assert.ok(page.indexOf("<TradeCsvImport") < page.indexOf(">持仓明细</h3>"));
   assert.match(page, /<TradeCsvImport method=\{method\} hide=\{hide\}/);
-  assert.match(page, /导入前的原文件备份在数据目录的 <span className="font-mono">\{imported\.backup\}<\/span>/);
   assert.match(ui, /\{r\.record \? p\(detailOf\(r\.record\)\) : ""\}/, "数字列遮");
   assert.match(ui, /\{show\(s\.text\)\}/, "检查结果里夹着的股数遮");
   assert.match(ui, /hide \? \(\{ WebkitTextSecurity: "disc" \}/, "输入框原文遮");
@@ -134,6 +133,23 @@ test("界面:导入面板挂在「记一笔」下面;本机解析不走 AI;数�
   assert.match(be, /action: "import_preview", rows, selected/);
   assert.match(be, /action: "import", rows, method/);
   assert.match(ui, /x\.problem === null && x\.duplicate !== "existing"/, "默认不勾和已记重复的");
+  assert.doesNotMatch(ui, /原文件备份|备份到数据目录|数据目录的/, "备份不再说成数据目录里的文件/目录");
+});
+
+test("界面:导入前先在本机数据库留备份，备份提示展示备份标识而不是数据目录文件", async () => {
+  const { withRenderer, textOf } = await import("./helpers/render.ts");
+  await withRenderer(async (r) => {
+    const { TradeCsvImport } = await r.load("/src/verticals/finance/components/TradeCsvImport.tsx");
+    const t = textOf(r.html(TradeCsvImport, { method: "fifo", hide: false, onDone: () => {} }));
+    assert.match(t, /批量导入流水（CSV \/ 复制粘贴）/);
+    assert.match(t, /在本机解析，不发给 AI；写进去之前先在本机数据库留备份/);
+    assert.doesNotMatch(t, /数据目录|原文件/);
+    const { BackupNotice } = await r.load("/src/verticals/finance/pages/Portfolio.tsx");
+    const imported = textOf(r.html(BackupNotice, { when: "导入前", backup: "ledger/持仓导入备份-2026-10-09", extra: "也可以直接在下面的流水列表里逐笔删" }));
+    assert.match(imported, /导入前的数据已在本机数据库留备份（备份标识：\s*ledger\/持仓导入备份-2026-10-09\s*）/);
+    assert.match(imported, /需要回退时可按该备份标识从数据库导出恢复；也可以直接在下面的流水列表里逐笔删/);
+    assert.doesNotMatch(imported, /原文件|数据目录|README|恢复说明/);
+  });
 });
 
 test("界面:导入会让已记流水变成算不了的要提前说;预览也查大小;导入失败重新预览、已写进去的取消勾选", () => {

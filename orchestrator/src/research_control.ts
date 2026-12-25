@@ -1,11 +1,10 @@
 /** Detached research cancellation: durable request/ack, never trust a stored PID.
- * Control lives outside the agent's run workspace. A run id is reserved once;
+ * Control lives in the application database, outside the agent's run workspace. A run id is reserved once;
  * retries use a new id, so a late cancel cannot affect a replacement worker.
  */
-import fs from "node:fs";
-import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { NOFOLLOW_FLAG, writeJson } from "./fsutil.ts";
+
+import { openDb, tx } from "./db.ts";
 
 export class ResearchControlError extends Error {
   readonly code: string;
@@ -20,81 +19,102 @@ export function isResearchCancellation(error: unknown, signal?: AbortSignal): bo
   return signal?.aborted === true && error === signal.reason && !(error instanceof ResearchControlError);
 }
 const states = new Set(["starting", "running", "complete", "incomplete", "stale", "failed", "cancelled"]);
-function controlPath(dataRoot: string, runId: string, file?: string): string {
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(runId)) throw new ResearchControlError("bad_run_id", "非法研究编号");
-  let current = path.resolve(dataRoot);
-  for (const segment of ["research-control", runId, ...(file ? [file] : [])]) {
-    current = path.join(current, segment);
-    try {
-      if (fs.lstatSync(current).isSymbolicLink()) throw new ResearchControlError("path_symlink", "研究控制路径包含链接");
-    } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
-  }
-  return current;
+const RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+function assertRunId(runId: string): string {
+  if (typeof runId !== "string" || !RUN_ID_RE.test(runId)) throw new ResearchControlError("bad_run_id", "非法研究编号");
+  return runId;
 }
+
+function rowToControl(row: Record<string, unknown>): ResearchControl {
+  const token = row.token;
+  const state = row.state;
+  const finishedAt = row.finished_at;
+  if (
+    typeof token !== "string" || !/^[a-f0-9-]{36}$/.test(token) ||
+    typeof state !== "string" || !states.has(state) ||
+    !(finishedAt === null || typeof finishedAt === "string")
+  ) {
+    throw new ResearchControlError("control_invalid", "研究控制记录损坏，未执行取消");
+  }
+  return { token, state: state as ResearchControl["state"], finished_at: finishedAt };
+}
+
+function isUniqueViolation(error: unknown): boolean {
+  const code = (error as { errcode?: unknown } | null)?.errcode;
+  if (typeof code === "number" && (code & 0xff) === 19) return true;
+  const text = error instanceof Error ? error.message : String(error);
+  return /UNIQUE constraint failed|PRIMARY KEY constraint failed/i.test(text);
+}
+
 export function readResearchControl(dataRoot: string, runId: string): ResearchControl | null {
-  const file = controlPath(dataRoot, runId, "owner.json");
-  let fd: number;
-  try { fd = fs.openSync(file, fs.constants.O_RDONLY | NOFOLLOW_FLAG | fs.constants.O_NONBLOCK); }
-  catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return null; throw e; }
-  try {
-    const st = fs.fstatSync(fd);
-    if (!st.isFile() || st.size > 4096) throw new Error("shape");
-    const v = JSON.parse(fs.readFileSync(fd, "utf8")) as ResearchControl;
-    if (!v || !/^[a-f0-9-]{36}$/.test(v.token) || !states.has(v.state) ||
-        !(v.finished_at === null || typeof v.finished_at === "string")) throw new Error("shape");
-    return v;
-  } catch { throw new ResearchControlError("control_invalid", "研究控制记录损坏，未执行取消"); }
-  finally { fs.closeSync(fd); }
+  assertRunId(runId);
+  const db = openDb(dataRoot);
+  const row = db.prepare("SELECT run_id, token, state, updated_at, finished_at FROM research_control WHERE run_id = ?").get(runId);
+  if (!row) return null;
+  return rowToControl(row as Record<string, unknown>);
 }
 export function reserveResearch(dataRoot: string, runId: string): ResearchControl {
-  const dir = controlPath(dataRoot, runId);
-  fs.mkdirSync(path.dirname(dir), { recursive: true });
-  try { fs.mkdirSync(controlPath(dataRoot, runId), { mode: 0o700 }); }
-  catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "EEXIST") throw new ResearchControlError("run_exists", "研究编号已使用，请创建新的研究");
+  assertRunId(runId);
+  const db = openDb(dataRoot);
+  const record: ResearchControl = { token: randomUUID(), state: "starting", finished_at: null };
+  const updatedAt = new Date().toISOString();
+  try {
+    tx(db, () => {
+      db.prepare("INSERT INTO research_control (run_id, token, state, updated_at, finished_at) VALUES (?, ?, ?, ?, ?)")
+        .run(runId, record.token, record.state, updatedAt, record.finished_at);
+      db.prepare("DELETE FROM research_decisions WHERE run_id = ?").run(runId);
+    });
+  } catch (e) {
+    if (isUniqueViolation(e)) throw new ResearchControlError("run_exists", "研究编号已使用，请创建新的研究");
     throw e;
   }
-  const record: ResearchControl = { token: randomUUID(), state: "starting", finished_at: null };
-  writeJson(controlPath(dataRoot, runId, "owner.json"), record);
   return record;
 }
-/** 删掉一次运行的控制记录目录(研究归档被删除时同步清掉)。
- *  目录不存在按成功处理;runId 非法或路径含链接由 controlPath 拦下(抛 ResearchControlError),
- *  不会顺着链接删到数据区外面去。调用方必须先确认这条运行已经结束。 */
+/** 删掉一次运行的控制记录(研究归档被删除时同步清掉)。
+ *  记录不存在按成功处理;runId 非法由 assertRunId 拦下(抛 ResearchControlError)。调用方必须先确认这条运行已经结束。 */
 export function removeResearchControl(dataRoot: string, runId: string): void {
-  fs.rmSync(controlPath(dataRoot, runId), { recursive: true, force: true });
+  assertRunId(runId);
+  const db = openDb(dataRoot);
+  tx(db, () => {
+    db.prepare("DELETE FROM research_decisions WHERE run_id = ?").run(runId);
+    db.prepare("DELETE FROM research_control WHERE run_id = ?").run(runId);
+  });
 }
 export function updateResearchControl(dataRoot: string, runId: string, token: string, state: ResearchControl["state"]): void {
-  const record = readResearchControl(dataRoot, runId);
-  if (!record || record.token !== token) throw new ResearchControlError("control_mismatch", "研究运行身份不匹配");
-  if (record.finished_at) return;
-  writeJson(controlPath(dataRoot, runId, "owner.json"), { ...record, state,
-    finished_at: state === "running" || state === "starting" ? null : new Date().toISOString() });
+  assertRunId(runId);
+  const db = openDb(dataRoot);
+  tx(db, () => {
+    const row = db.prepare("SELECT run_id, token, state, updated_at, finished_at FROM research_control WHERE run_id = ?").get(runId);
+    const record = row ? rowToControl(row as Record<string, unknown>) : null;
+    if (!record || record.token !== token) throw new ResearchControlError("control_mismatch", "研究运行身份不匹配");
+    if (record.finished_at) return;
+    const updatedAt = new Date().toISOString();
+    const finishedAt = state === "running" || state === "starting" ? null : updatedAt;
+    db.prepare("UPDATE research_control SET state = ?, updated_at = ?, finished_at = ? WHERE run_id = ?")
+      .run(state, updatedAt, finishedAt, runId);
+  });
 }
 export function researchDecision(dataRoot: string, runId: string): "cancel" | "finalize" | null {
-  const file = controlPath(dataRoot, runId, "decision");
-  let fd: number;
-  try { fd = fs.openSync(file, fs.constants.O_RDONLY | NOFOLLOW_FLAG | fs.constants.O_NONBLOCK); }
-  catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return null; throw e; }
-  try {
-    const st = fs.fstatSync(fd);
-    if (!st.isFile() || st.size > 8) throw new ResearchControlError("control_invalid", "研究收尾决定损坏");
-    const value = fs.readFileSync(fd, "utf8");
-    if (value !== "cancel" && value !== "finalize") throw new ResearchControlError("control_invalid", "研究收尾决定损坏");
-    return value;
-  } finally { fs.closeSync(fd); }
+  assertRunId(runId);
+  const db = openDb(dataRoot);
+  const row = db.prepare("SELECT decision FROM research_decisions WHERE run_id = ?").get(runId);
+  if (!row) return null;
+  const value = (row as Record<string, unknown>).decision;
+  if (value !== "cancel" && value !== "finalize") throw new ResearchControlError("control_invalid", "研究收尾决定损坏");
+  return value;
 }
 /** Publish a fully written decision atomically, without replacing the winner.
  * Cancellation and archival compete for this single slot across processes.
  */
 function decide(dataRoot: string, runId: string, value: "cancel" | "finalize") {
-  const temporary = controlPath(dataRoot, runId, `decision-${randomUUID()}`);
-  fs.writeFileSync(temporary, value, { flag: "wx", mode: 0o600 });
-  try {
-    try { fs.linkSync(temporary, controlPath(dataRoot, runId, "decision")); }
-    catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; }
-    return researchDecision(dataRoot, runId);
-  } finally { fs.unlinkSync(temporary); }
+  assertRunId(runId);
+  const db = openDb(dataRoot);
+  db.prepare(
+    "INSERT OR IGNORE INTO research_decisions (run_id, decision, created_at) " +
+      "SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM research_control WHERE run_id = ?)",
+  ).run(runId, value, new Date().toISOString(), runId);
+  return researchDecision(dataRoot, runId);
 }
 export function researchCancellationRequested(dataRoot: string, runId: string): boolean {
   return researchDecision(dataRoot, runId) === "cancel";

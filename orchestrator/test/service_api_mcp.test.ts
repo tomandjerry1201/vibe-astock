@@ -3,7 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -26,6 +26,9 @@ import { API_COOKIE, PRODUCT_NAME, PRODUCT_SLUG, REPO_SLUG } from "../src/brand.
 
 
 import { DIRECTIONS, VERIFY_METRIC_KEYS } from "../src/finance/shortline/verify_metrics.ts";
+import { cleanupDataRoot, replaceDbWithSymlink, resetStorage, updateLedgerRecord } from "./helpers/storage.ts";
+
+after(() => resetStorage());
 import "../src/finance/register.ts";   // 测试文件也是入口:插件要先注册
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 /** 解释器:VRA_PYTHON → 仓库 .venv → 上一级 .venv(开发布局)→ PATH 上的 python3;不写死任何机器的绝对路径 */
@@ -978,11 +981,11 @@ test("台账全量读取也要过 safePath —— 防线只在次要入口生效
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), "vra-outside-"));
   const ctx = { repoRoot: root, dataRoot: root, python: "python3", node: process.execPath } as ServiceContext;
 
-  // 先正常写一条,确保目录与文件存在
+  // 先正常写一条(落数据库),再在旧 ledger 路径上塞一个指向区外的链接(false path guard)
   ledgerUpsert(ctx, { kind: "position", record: { symbol: "300308", shares: 1, cost: 1 } });
+  fs.mkdirSync(path.join(root, "ledger"), { recursive: true });
   const f = path.join(root, "ledger", "position.json");
   fs.writeFileSync(path.join(outside, "evil.json"), JSON.stringify({ schema_version: 1, kind: "position", records: [] }));
-  fs.rmSync(f);
   fs.symlinkSync(path.join(outside, "evil.json"), f); // 数据区里被塞了指向区外的链接
 
   // 单查会被挡 —— 这条原本就过
@@ -1012,14 +1015,28 @@ test("🔴 /ledger 的 records 与 issues 必须来自同一次读盘(分两次�
   assert.deepEqual({ ...snap.issues }, {});
 
   // 手改成不合契约的一条:同一次快照里,它既在 records 里、也在 issues 里 —— 两半对得上
-  const file = path.join(ctx.dataRoot, "ledger", "thesis.json");
-  const d = JSON.parse(fs.readFileSync(file, "utf8")) as { records: Record<string, unknown>[] };
-  d.records[0]!.title = 123; // title 应是字符串
-  fs.writeFileSync(file, JSON.stringify(d));
+  updateLedgerRecord(ctx.dataRoot, "thesis", rec.id, (r) => { r.title = 123; }); // title 应是字符串
   const bad = ledgerSnapshot(ctx);
   assert.equal(bad.records.thesis?.length, 1, "坏记录仍然返回(不删不改)");
   assert.equal(bad.issues.thesis?.length, 1, "同一份响应里必须同时报出问题");
   assert.equal(bad.issues.thesis?.[0]!.id, rec.id, "issue 指的就是响应里那条");
+});
+
+test("🔴 主库被换成符号链接:台账服务报 corrupt,不读取也不写入链接目标文件", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "vra-ledgerdblink-"));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "vra-ledgerdbout-"));
+  const ctx = { repoRoot: root, dataRoot: root, python: "python3", node: process.execPath } as ServiceContext;
+  try {
+    ledgerUpsert(ctx, { kind: "position", record: { symbol: "300308", shares: 1, cost: 1 } });
+    const victim = path.join(outside, "victim.sqlite3");
+    fs.writeFileSync(victim, "keep");
+    replaceDbWithSymlink(root, victim);
+    assert.throws(() => ledgerList(ctx, "position"), (e: unknown) => e instanceof ServiceError && e.code === "corrupt");
+    assert.throws(() => ledgerUpsert(ctx, { kind: "position", record: { symbol: "300308", shares: 2, cost: 2 } }), (e: unknown) => e instanceof ServiceError && e.code === "corrupt");
+    assert.equal(fs.readFileSync(victim, "utf8"), "keep", "链接指向的文件未被写");
+  } finally {
+    cleanupDataRoot(root, outside);
+  }
 });
 
 test("🔴 垂类自管的台账种类(managedWrites)不许经通用接口写或删,读照常;别的种类不受影响", async () => {

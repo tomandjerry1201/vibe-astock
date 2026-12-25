@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import "../src/finance/register.ts";   // 测试文件也是入口:插件要先注册
 import { createApiServer } from "../src/api.ts";
 import { deleteRun, ServiceError, type ServiceContext } from "../src/service.ts";
+import { cleanupDataRoot, corruptDbFile, execSql, testDb } from "./helpers/storage.ts";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
@@ -17,7 +18,7 @@ function tmpCtx(): { ctx: ServiceContext; runs: string; cleanup: () => void } {
   const runs = path.join(dataRoot, "runs");
   fs.mkdirSync(runs, { recursive: true });
   const ctx: ServiceContext = { repoRoot: REPO, dataRoot, python: "python3", node: "node" };
-  return { ctx, runs, cleanup: () => fs.rmSync(dataRoot, { recursive: true, force: true }) };
+  return { ctx, runs, cleanup: () => cleanupDataRoot(dataRoot) };
 }
 function mkRun(runs: string, id: string): string {
   const d = path.join(runs, id);
@@ -25,8 +26,20 @@ function mkRun(runs: string, id: string): string {
   return d;
 }
 const FINISHED = "2026-09-06T18:39:50.505+08:00";
+const CONTROL_TOKEN = "11111111-2222-3333-4444-555555555555";
 function writeManifest(dir: string, body: string | object): void {
   fs.writeFileSync(path.join(dir, "manifest.json"), typeof body === "string" ? body : JSON.stringify(body));
+}
+function seedControl(dataRoot: string, runId: string, row: { token?: string; state?: string; finished_at?: string | null } = {}): void {
+  execSql(
+    dataRoot,
+    "INSERT INTO research_control (run_id, token, state, updated_at, finished_at) VALUES (?, ?, ?, ?, ?)",
+    [runId, row.token ?? CONTROL_TOKEN, row.state ?? "running", FINISHED, row.finished_at === undefined ? null : row.finished_at],
+  );
+}
+function controlRowCount(dataRoot: string, table: "research_control" | "research_decisions", runId: string): number {
+  const row = testDb(dataRoot).prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE run_id = ?`).get(runId) as { n?: unknown } | undefined;
+  return Number(row?.n ?? 0);
 }
 const codeOf = (e: unknown): string | undefined => (e instanceof ServiceError ? e.code : undefined);
 
@@ -71,58 +84,58 @@ test("deleteRun:进程级兜底——清单已结束但 control 明确未收尾 
   const t = tmpCtx(); try {
     const d = mkRun(t.runs, "run-control");
     writeManifest(d, { run_id: "run-control", symbol: "300308", status: "complete", exit_code: 0, finished_at: FINISHED, gate: { ok: true } });
-    // control(owner.json)存在且 finished_at=null = worker 还活着(比 manifest 更实时)
-    const cdir = path.join(t.ctx.dataRoot, "research-control", "run-control");
-    fs.mkdirSync(cdir, { recursive: true });
-    fs.writeFileSync(path.join(cdir, "owner.json"), JSON.stringify({ token: "11111111-2222-3333-4444-555555555555", state: "running", finished_at: null }));
+    // control 存在且 finished_at=null = worker 还活着(比 manifest 更实时)
+    seedControl(t.ctx.dataRoot, "run-control", { state: "running", finished_at: null });
     assert.throws(() => deleteRun(t.ctx, "run-control"), (e: unknown) => codeOf(e) === "run_in_progress");
     assert.equal(fs.existsSync(d), true);
   } finally { t.cleanup(); }
 });
 
-test("deleteRun:进程级兜底——control 损坏读不出来 → 拒删 control_unreadable,目录保留", () => {
+test("deleteRun:进程级兜底——control 行损坏读不出来 → 拒删 control_unreadable,目录保留", () => {
   const t = tmpCtx(); try {
     const d = mkRun(t.runs, "run-badcontrol");
     writeManifest(d, { run_id: "run-badcontrol", symbol: "300308", status: "complete", exit_code: 0, finished_at: FINISHED, gate: { ok: true } });
-    // owner.json 半截 JSON:readResearchControl 抛 ResearchControlError(不是 ServiceError)。
+    // 损坏的控制行:readResearchControl 抛 ResearchControlError(不是 ServiceError)。
     // 少一条证据就不该删——吞掉它等于"确认不了也照删"。
-    const cdir = path.join(t.ctx.dataRoot, "research-control", "run-badcontrol");
-    fs.mkdirSync(cdir, { recursive: true });
-    fs.writeFileSync(path.join(cdir, "owner.json"), '{ "token": "1111');
+    seedControl(t.ctx.dataRoot, "run-badcontrol", { token: "bad", state: "running", finished_at: null });
     assert.throws(() => deleteRun(t.ctx, "run-badcontrol"), (e: unknown) => codeOf(e) === "control_unreadable");
     assert.equal(fs.existsSync(d), true, "确认不了是否还在跑,运行目录必须保留");
   } finally { t.cleanup(); }
 });
 
-test("deleteRun:删除成功时连带清掉 control 目录,不留孤儿(否则同名 run 再也建不起来)", () => {
+test("deleteRun:进程级兜底——数据库损坏读不出来 → 拒删 control_unreadable,目录保留", () => {
   const t = tmpCtx(); try {
-    const d = mkRun(t.runs, "run-cleanup");
-    writeManifest(d, { run_id: "run-cleanup", symbol: "300308", status: "complete", exit_code: 0, finished_at: FINISHED, gate: { ok: true } });
-    const cdir = path.join(t.ctx.dataRoot, "research-control", "run-cleanup");
-    fs.mkdirSync(cdir, { recursive: true });
-    fs.writeFileSync(path.join(cdir, "owner.json"), JSON.stringify({ token: "11111111-2222-3333-4444-555555555555", state: "complete", finished_at: FINISHED }));
-    assert.equal(deleteRun(t.ctx, "run-cleanup").deleted, true);
-    assert.equal(fs.existsSync(d), false, "运行目录应被删除");
-    assert.equal(fs.existsSync(cdir), false, "control 目录要一起清掉:留着的话 reserveResearch 会判 run_exists");
+    const d = mkRun(t.runs, "run-baddb");
+    writeManifest(d, { run_id: "run-baddb", symbol: "300308", status: "complete", exit_code: 0, finished_at: FINISHED, gate: { ok: true } });
+    corruptDbFile(t.ctx.dataRoot);
+    assert.throws(() => deleteRun(t.ctx, "run-baddb"), (e: unknown) => codeOf(e) === "control_unreadable");
+    assert.equal(fs.existsSync(d), true, "数据库不可读时无法确认状态,运行目录必须保留");
   } finally { t.cleanup(); }
 });
 
-// chmod 在 Windows 上挡不住目录删除,这条只在 POSIX 跑(仓库既有写法,见 ingest.test.ts)
-test("deleteRun:清 control 失败 → delete_failed(不是 500),且运行目录原封不动(锁住「先 control 后目录」的顺序)",
-  { skip: process.platform === "win32" }, () => {
+test("deleteRun:删除成功时连带清掉控制记录与收尾决定,不留孤儿(否则同名 run 再也建不起来)", () => {
+  const t = tmpCtx(); try {
+    const d = mkRun(t.runs, "run-cleanup");
+    writeManifest(d, { run_id: "run-cleanup", symbol: "300308", status: "complete", exit_code: 0, finished_at: FINISHED, gate: { ok: true } });
+    seedControl(t.ctx.dataRoot, "run-cleanup", { state: "complete", finished_at: FINISHED });
+    execSql(t.ctx.dataRoot, "INSERT INTO research_decisions (run_id, decision, created_at) VALUES (?, ?, ?)", ["run-cleanup", "finalize", FINISHED]);
+    assert.equal(deleteRun(t.ctx, "run-cleanup").deleted, true);
+    assert.equal(fs.existsSync(d), false, "运行目录应被删除");
+    assert.equal(controlRowCount(t.ctx.dataRoot, "research_control", "run-cleanup"), 0, "控制记录要一起清掉:留着的话 reserveResearch 会判 run_exists");
+    assert.equal(controlRowCount(t.ctx.dataRoot, "research_decisions", "run-cleanup"), 0, "收尾决定也要一起清掉");
+  } finally { t.cleanup(); }
+});
+
+test("deleteRun:清 control 失败 → delete_failed(不是 500),且运行目录原封不动(锁住「先 control 后目录」的顺序)", () => {
   const t = tmpCtx(); try {
     const d = mkRun(t.runs, "run-locked");
     writeManifest(d, { run_id: "run-locked", symbol: "300308", status: "complete", exit_code: 0, finished_at: FINISHED, gate: { ok: true } });
-    const croot = path.join(t.ctx.dataRoot, "research-control");
-    fs.mkdirSync(path.join(croot, "run-locked"), { recursive: true });
-    fs.writeFileSync(path.join(croot, "run-locked", "owner.json"), JSON.stringify({ token: "11111111-2222-3333-4444-555555555555", state: "complete", finished_at: FINISHED }));
-    fs.chmodSync(croot, 0o500);   // 目录只读:删不掉里面的 run-locked
-    try {
-      // 删除动作自身失败抛的是 fs 的 errno 错误,不接就是 HTTP 500 "internal",用户看不到一句有用的话
-      assert.throws(() => deleteRun(t.ctx, "run-locked"), (e: unknown) => codeOf(e) === "delete_failed");
-      // 顺序反过来的话运行目录已经没了,而 control 成孤儿 —— 这条断言就是用来钉住顺序的
-      assert.equal(fs.existsSync(d), true, "第一步失败时运行目录必须还在");
-    } finally { fs.chmodSync(croot, 0o700); }
+    seedControl(t.ctx.dataRoot, "run-locked", { state: "complete", finished_at: FINISHED });
+    testDb(t.ctx.dataRoot).exec("CREATE TRIGGER block_control_delete BEFORE DELETE ON research_control BEGIN SELECT RAISE(ABORT, 'blocked'); END");
+    // 删除动作自身失败抛的是数据库错误,不接就是 HTTP 500 "internal",用户看不到一句有用的话
+    assert.throws(() => deleteRun(t.ctx, "run-locked"), (e: unknown) => codeOf(e) === "delete_failed");
+    // 顺序反过来的话运行目录已经没了,而 control 成孤儿 —— 这条断言就是用来钉住顺序的
+    assert.equal(fs.existsSync(d), true, "第一步失败时运行目录必须还在");
   } finally { t.cleanup(); }
 });
 

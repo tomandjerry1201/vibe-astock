@@ -1,25 +1,39 @@
 /**
  * 防篡改登记簿:链的复算、现状对比、补登 / 重新登记、链头核对,以及「登记失败不拦原操作」。
- * 每种篡改都真的去改磁盘文件,而不是改内存里的对象 —— 要防的就是绕开软件直接动文件。
+ * 每种篡改都真的去改数据库行(测试辅助 SQL),而不是改内存里的对象 —— 要防的就是绕开软件直接动数据。
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import "../src/finance/register.ts";   // 测试文件也是入口:插件要先注册
-import { GENESIS, appendAudit, canonicalJson, chainFile, checkHead, fingerprint, formatHead, parseChain, runSeal, verifyAudit, type AuditEntry } from "../src/audit_chain.ts";
+import { GENESIS, appendAudit, canonicalJson, checkHead, fingerprint, formatHead, parseChain, runSeal, verifyAudit, type AuditEntry } from "../src/audit_chain.ts";
 import { createApiServer } from "../src/api.ts";
 import { auditCheckHead, auditRegister, auditVerify, deleteRun, ledgerInsertMany, ledgerRemove, ledgerUpsert, ServiceError, type ServiceContext } from "../src/service.ts";
+import {
+  auditChainText,
+  auditRows,
+  cleanupDataRoot,
+  corruptDbFile,
+  deleteLedgerRow,
+  replaceDbWithSymlink,
+  resetStorage,
+  seedLedger,
+  testDb,
+  updateLedgerRecord,
+} from "./helpers/storage.ts";
+
+after(() => resetStorage());
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const FINISHED = "2026-10-09T15:00:00.000+08:00";
 
 function tmpCtx(): { ctx: ServiceContext; cleanup: () => void } {
   const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), "vr-audit-"));
-  return { ctx: { repoRoot: REPO, dataRoot, python: "python3", node: "node" }, cleanup: () => fs.rmSync(dataRoot, { recursive: true, force: true }) };
+  return { ctx: { repoRoot: REPO, dataRoot, python: "python3", node: "node" }, cleanup: () => cleanupDataRoot(dataRoot) };
 }
 
 const APPENDIX = "## 附录\n证据 ev-aaaaaa\n";
@@ -39,7 +53,7 @@ function mkRun(ctx: ServiceContext, id: string, finished = true): string {
   return d;
 }
 const seal = (ctx: ServiceContext, id: string) => appendAudit(ctx.dataRoot, [runSeal(id, path.join(ctx.dataRoot, "runs", id))]);
-const chainLines = (ctx: ServiceContext) => fs.readFileSync(chainFile(ctx.dataRoot), "utf8").split("\n").filter(Boolean);
+const chainActions = (ctx: ServiceContext) => auditRows(ctx.dataRoot).map((r) => String(r.action));
 const note = (title: string) => ({ title, body: "正文", category: "review" });
 const TOKEN = "t".repeat(32);
 async function withApi(ctx: ServiceContext, fn: (call: (p: string, body?: unknown, token?: string) => Promise<Response>) => Promise<void>): Promise<void> {
@@ -71,7 +85,7 @@ test("追加:序号从 1 连续、第一条接 64 个 0、每条接上一条;一
     assert.equal(a[0]!.seq, 1); assert.equal(a[0]!.prev, GENESIS);
     assert.deepEqual(b.map((e) => e.seq), [2, 3]);
     assert.equal(b[0]!.prev, a[0]!.hash); assert.equal(b[1]!.prev, b[0]!.hash);
-    const parsed = parseChain(fs.readFileSync(chainFile(t.ctx.dataRoot), "utf8"));
+    const parsed = parseChain(auditChainText(t.ctx.dataRoot));
     assert.equal(parsed.entries.length, 3);
     assert.deepEqual(parsed.problems, []);
   } finally { t.cleanup(); }
@@ -89,30 +103,26 @@ test("台账:从软件里增改删都登记,核对一致;绕开软件改 / 删 /
     assert.deepEqual(r.issues, []);
     assert.equal(r.consistent.ledger, 2);
     assert.equal(r.entries, 5);
-    assert.deepEqual(chainLines(t.ctx).map((l) => (JSON.parse(l) as AuditEntry).action), ["save", "save", "save", "save", "remove"]);
+    assert.deepEqual(chainActions(t.ctx), ["save", "save", "save", "save", "remove"]);
 
-    // 绕开软件:改 a、删 b、手写一条新的
-    const file = path.join(t.ctx.dataRoot, "ledger", "note.json");
-    const data = JSON.parse(fs.readFileSync(file, "utf8"));
-    data.records = data.records.filter((x: { id: string }) => x.id !== b.id)
-      .map((x: { id: string; title: string }) => (x.id === a.id ? { ...x, title: "被人改过" } : x));
-    data.records.push({ ...note("手写的"), id: "note-hand", kind: "note", created_at: FINISHED, updated_at: FINISHED });
-    fs.writeFileSync(file, JSON.stringify(data));
+    // 绕开软件:改 a、删 b、手写一条新的(直接改数据库行)
+    updateLedgerRecord(t.ctx.dataRoot, "note", a.id, (rec) => { rec.title = "被人改过"; });
+    deleteLedgerRow(t.ctx.dataRoot, "note", b.id);
+    seedLedger(t.ctx.dataRoot, "note", [{ id: "note-hand", title: "手写的", body: "正文", category: "review", created_at: FINISHED, updated_at: FINISHED }]);
     r = auditVerify(t.ctx);
     assert.equal(r.chain_ok, true, "改的是台账不是登记簿,链本身是通的");
     assert.deepEqual(kinds(t.ctx), [`ledger:changed:note/${a.id}`, `ledger:missing:note/${b.id}`, "ledger:unregistered:note/note-hand"].sort());
     assert.equal(r.issues.find((i) => i.kind === "changed")!.last!.action, "save");
 
     // 从软件里删过的 c 被人手动加回来 → 报「又出现了」,不是普通的改过
-    data.records.push({ ...note("第三条"), id: c!.id, kind: "note", created_at: FINISHED, updated_at: FINISHED });
-    fs.writeFileSync(file, JSON.stringify(data));
+    seedLedger(t.ctx.dataRoot, "note", [{ id: c!.id, title: "第三条", body: "正文", category: "review", created_at: FINISHED, updated_at: FINISHED }]);
     const back = auditVerify(t.ctx).issues.find((i) => i.ref === `note/${c!.id}`)!;
     assert.equal(back.kind, "changed"); assert.match(back.why, /已删除，现在又出现了/);
 
     // 删一条本来就没有的:什么都没删,就不登记
-    const n = chainLines(t.ctx).length;
+    const n = auditRows(t.ctx.dataRoot).length;
     assert.equal(ledgerRemove(t.ctx, { kind: "note", id: "note-nope" }).removed, false);
-    assert.equal(chainLines(t.ctx).length, n);
+    assert.equal(auditRows(t.ctx.dataRoot).length, n);
   } finally { t.cleanup(); }
 });
 
@@ -151,7 +161,7 @@ test("研究运行:没结束的不判没登记;已结束没登记的要补登;�
     assert.equal(deleteRun(t.ctx, "deleted").deleted, true);
     fs.rmSync(path.join(t.ctx.dataRoot, "runs", "gone"), { recursive: true });
     assert.deepEqual(kinds(t.ctx), ["run:missing:gone", "run:unregistered:old"]);
-    assert.equal((JSON.parse(chainLines(t.ctx).at(-1)!) as AuditEntry).action, "remove");
+    assert.equal(chainActions(t.ctx).at(-1), "remove");
     mkRun(t.ctx, "deleted");   // 删过的目录被人放回来
     const back = auditVerify(t.ctx).issues.find((i) => i.ref === "deleted")!;
     assert.equal(back.kind, "changed"); assert.match(back.why, /已删除，现在又出现了/);
@@ -163,15 +173,13 @@ test("补登只登没登记的;改过的 / 不见了的要明说才认,认了以
     mkRun(t.ctx, "old");
     const a = ledgerUpsert(t.ctx, { kind: "note", record: note("a") });
     const b = ledgerUpsert(t.ctx, { kind: "note", record: note("b") });
-    const file = path.join(t.ctx.dataRoot, "ledger", "note.json");
-    const data = JSON.parse(fs.readFileSync(file, "utf8"));
-    data.records = data.records.filter((x: { id: string }) => x.id !== b.id).map((x: { id: string }) => (x.id === a.id ? { ...x, title: "改" } : x));
-    fs.writeFileSync(file, JSON.stringify(data));
+    updateLedgerRecord(t.ctx.dataRoot, "note", a.id, (rec) => { rec.title = "改"; });
+    deleteLedgerRow(t.ctx.dataRoot, "note", b.id);
 
     let out = auditRegister(t.ctx, {});
     assert.equal(out.added, 1);
     assert.deepEqual(out.report.issues.map((i) => i.kind).sort(), ["changed", "missing"]);
-    assert.equal((JSON.parse(chainLines(t.ctx).at(-1)!) as AuditEntry).action, "backfill");
+    assert.equal(chainActions(t.ctx).at(-1), "backfill");
 
     out = auditRegister(t.ctx, { changed: true, missing: "yes" });   // 只有 true 才算明说
     assert.equal(out.added, 1);
@@ -179,8 +187,7 @@ test("补登只登没登记的;改过的 / 不见了的要明说才认,认了以
     out = auditRegister(t.ctx, { missing: true });
     assert.equal(out.added, 1);
     assert.deepEqual(out.report.issues, []);
-    const actions = chainLines(t.ctx).map((l) => (JSON.parse(l) as AuditEntry).action);
-    assert.deepEqual(actions, ["save", "save", "backfill", "reseal", "drop"]);
+    assert.deepEqual(chainActions(t.ctx), ["save", "save", "backfill", "reseal", "drop"]);
     assert.equal(out.report.chain_ok, true);
   } finally { t.cleanup(); }
 });
@@ -189,16 +196,29 @@ test("改登记簿:改一条报「被改过」,改完重算指纹也接不上下
   for (const how of ["edit", "rehash", "delete", "insert"] as const) {
     const t = tmpCtx(); try {
       for (const x of ["a", "b", "c", "d"]) ledgerUpsert(t.ctx, { kind: "note", record: note(x) });
-      const lines = chainLines(t.ctx);
-      if (how === "edit") { const e = JSON.parse(lines[1]!); e.ref = "note/别的"; lines[1] = JSON.stringify(e); }
-      if (how === "rehash") {   // 懂算法的人:改完把这条自己的指纹也重算
-        const e = JSON.parse(lines[1]!); e.ref = "note/别的";
-        e.hash = fingerprint({ seq: e.seq, at: e.at, subject: e.subject, ref: e.ref, action: e.action, content: e.content, files: e.files, prev: e.prev });
-        lines[1] = JSON.stringify(e);
+      const db = testDb(t.ctx.dataRoot);
+      if (how === "edit") {
+        db.prepare("UPDATE audit_chain SET ref = ? WHERE seq = 2").run("note/别的");
       }
-      if (how === "delete") lines.splice(1, 1);
-      if (how === "insert") lines.splice(2, 0, lines[1]!);
-      fs.writeFileSync(chainFile(t.ctx.dataRoot), lines.join("\n") + "\n");
+      if (how === "rehash") {   // 懂算法的人:改完把这条自己的指纹也重算
+        const row = auditRows(t.ctx.dataRoot).find((r) => Number(r.seq) === 2)!;
+        const ref = "note/别的";
+        const files = row.files ? JSON.parse(String(row.files)) as Record<string, string> : undefined;
+        const hash = fingerprint({ seq: Number(row.seq), at: row.at, subject: row.subject, ref, action: row.action, content: row.content, files, prev: row.prev });
+        db.prepare("UPDATE audit_chain SET ref = ?, hash = ? WHERE seq = 2").run(ref, hash);
+      }
+      if (how === "delete") db.prepare("DELETE FROM audit_chain WHERE seq = 2").run();
+      if (how === "insert") {   // 直接往链上插一条新登记(前面接第 2 条,后面旧链接不上)
+        const row2 = auditRows(t.ctx.dataRoot).find((r) => Number(r.seq) === 2)!;
+        const at = new Date().toISOString();
+        const seq = 99;
+        const content = fingerprint("插入");
+        const prev = String(row2.hash);
+        const hash = fingerprint({ seq, at, subject: "ledger", ref: "note/插入", action: "save", content, files: undefined, prev });
+        db.prepare(
+          "INSERT INTO audit_chain (seq, at, subject, ref, action, content, files, prev, hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ).run(seq, at, "ledger", "note/插入", "save", content, null, prev, hash);
+      }
       const r = auditVerify(t.ctx);
       assert.equal(r.chain_ok, false, how);
       const serious = r.problems.filter((p) => p.serious);
@@ -210,23 +230,24 @@ test("改登记簿:改一条报「被改过」,改完重算指纹也接不上下
   }
 });
 
-test("写到一半中断:最后半行不算链断;下一次登记另起一行,照常接在最后一条完整的后面", () => {
+test("纯文本解析仍容错最后半行;库里出现格式不对的行按严重问题报出,不当空链", () => {
   const t = tmpCtx(); try {
     ledgerUpsert(t.ctx, { kind: "note", record: note("a") });
-    fs.appendFileSync(chainFile(t.ctx.dataRoot), '{"seq":2,"at":"2026-10');   // 没有换行的半截
-    let r = auditVerify(t.ctx);
-    assert.equal(r.chain_ok, true);
+    const text = auditChainText(t.ctx.dataRoot);
+    const parsed = parseChain(text + '{"seq":2,"at":"2026-10');   // 没有换行的半截
+    assert.equal(parsed.entries.length, 1);
+    assert.equal(parsed.problems.length, 1);
+    assert.equal(parsed.problems[0]!.serious, false);
+    assert.match(parsed.problems[0]!.why, /没写完/);
+    // 数据库写入是事务原子的,不会再出现半行;手工塞一条格式不对的行必须当场报出来
+    const db = testDb(t.ctx.dataRoot);
+    db.prepare("UPDATE audit_chain SET hash = ? WHERE seq = 1").run("不是64位指纹");
+    const r = auditVerify(t.ctx);
+    assert.equal(r.chain_ok, false);
+    assert.equal(r.entries, 0);
     assert.equal(r.problems.length, 1);
-    assert.equal(r.problems[0]!.serious, false);
-    assert.match(r.problems[0]!.why, /没写完/);
-    const b = ledgerUpsert(t.ctx, { kind: "note", record: note("b") });
-    r = auditVerify(t.ctx);
-    assert.equal(r.chain_ok, true);
-    assert.equal(r.entries, 2);
-    assert.deepEqual(r.issues, []);
-    assert.equal(r.head!.seq, 2);
-    assert.match(r.problems[0]!.why, /读不出来/, "半截变成中间一行,说法跟着变");
-    assert.ok(b.id);
+    assert.equal(r.problems[0]!.serious, true);
+    assert.match(r.problems[0]!.why, /格式不对/);
   } finally { t.cleanup(); }
 });
 
@@ -240,21 +261,30 @@ test("链头:对得上 / 登记被删减 / 整份按新内容重写 / 粘错东�
     assert.equal(checkHead(t.ctx.dataRoot, saved.split(" · ").at(-1)!).ok, true, "只粘指纹也能找");
 
     // 整份重写:改掉第 2 条的内容,再从头把链重算一遍 —— 链本身是通的,只有旧链头能发现
-    const lines = chainLines(t.ctx).map((l) => JSON.parse(l) as AuditEntry);
-    fs.rmSync(chainFile(t.ctx.dataRoot));
-    for (const e of lines) appendAudit(t.ctx.dataRoot, [{ subject: e.subject, ref: e.ref, action: e.action, content: e.seq === 2 ? fingerprint("假的") : e.content }]);
+    const oldRows = auditRows(t.ctx.dataRoot).map((row) => ({
+      subject: row.subject as "ledger" | "run",
+      ref: String(row.ref),
+      action: row.action as AuditEntry["action"],
+      content: row.content === null ? null : String(row.content),
+    }));
+    testDb(t.ctx.dataRoot).exec("DELETE FROM audit_chain");
+    for (const [i, e] of oldRows.entries()) {
+      appendAudit(t.ctx.dataRoot, [{ ...e, content: i === 1 ? fingerprint("假的") : e.content }]);
+    }
     assert.equal(auditVerify(t.ctx).chain_ok, true);
     const rewritten = auditCheckHead(t.ctx, saved);
     assert.equal(rewritten.ok, false);
     assert.match(rewritten.why, /第 3 条的指纹对不上/);
 
     // 删减到只剩 2 条
-    fs.writeFileSync(chainFile(t.ctx.dataRoot), chainLines(t.ctx).slice(0, 2).join("\n") + "\n");
+    testDb(t.ctx.dataRoot).exec("DELETE FROM audit_chain WHERE seq > 2");
     assert.match(auditCheckHead(t.ctx, saved).why, /只到第 2 条/);
     assert.match(checkHead(t.ctx.dataRoot, "ab".repeat(32)).why, /找不到这个指纹/);
     assert.match(checkHead(t.ctx.dataRoot, "随便一段话").why, /没在粘贴的内容里找到/);
-    // 第 3 条那一行被改坏(读不出来):不能说成「少了」
-    fs.writeFileSync(chainFile(t.ctx.dataRoot), [...chainLines(t.ctx), "{坏掉的一行"].join("\n") + "\n");
+    // 第 3 条那一行/那一条被改坏(读不出来):不能说成「少了」
+    testDb(t.ctx.dataRoot).prepare(
+      "INSERT INTO audit_chain (seq, at, subject, ref, action, content, files, prev, hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    ).run(3, new Date().toISOString(), "ledger", "note/坏", "save", null, null, GENESIS, "坏掉的一行");
     const garbled = auditCheckHead(t.ctx, saved);
     assert.equal(garbled.ok, false); assert.match(garbled.why, /第 3 行读不出来/);
     assert.doesNotMatch(garbled.why, /少/);
@@ -267,8 +297,7 @@ test("链头那一条被删、后面的还在 → 说「这一条被删掉」,�
     for (const x of ["a", "b"]) ledgerUpsert(t.ctx, { kind: "note", record: note(x) });
     const saved = auditVerify(t.ctx).head_text!;   // 第 2 条
     for (const x of ["c", "d"]) ledgerUpsert(t.ctx, { kind: "note", record: note(x) });
-    const lines = chainLines(t.ctx);
-    fs.writeFileSync(chainFile(t.ctx.dataRoot), [lines[0], lines[2], lines[3]].join("\n") + "\n");
+    testDb(t.ctx.dataRoot).exec("DELETE FROM audit_chain WHERE seq = 2");
     const r = auditCheckHead(t.ctx, saved);
     assert.equal(r.ok, false); assert.match(r.why, /没有第 2 条，却有更后面的登记/);
   } finally { t.cleanup(); }
@@ -278,9 +307,7 @@ test("链头对得上但它之前的登记有一行被改过 → 不能算完好
   const t = tmpCtx(); try {
     for (const x of ["a", "b", "c"]) ledgerUpsert(t.ctx, { kind: "note", record: note(x) });
     const saved = auditVerify(t.ctx).head_text!;
-    const lines = chainLines(t.ctx);
-    const e = JSON.parse(lines[0]!); e.content = fingerprint("改"); lines[0] = JSON.stringify(e);
-    fs.writeFileSync(chainFile(t.ctx.dataRoot), lines.join("\n") + "\n");
+    testDb(t.ctx.dataRoot).prepare("UPDATE audit_chain SET content = ? WHERE seq = 1").run(fingerprint("改"));
     const r = auditCheckHead(t.ctx, saved);
     assert.equal(r.ok, false);
     assert.match(r.why, /第 1 行有问题/);
@@ -289,46 +316,52 @@ test("链头对得上但它之前的登记有一行被改过 → 不能算完好
 
 test("登记写不进去时,台账照常保存;核对把没登记上的报出来", () => {
   const t = tmpCtx(); try {
-    fs.writeFileSync(path.join(t.ctx.dataRoot, "audit"), "占位:不是目录");   // 登记簿目录建不出来
+    const db = testDb(t.ctx.dataRoot);
+    db.exec("CREATE TRIGGER test_audit_fail BEFORE INSERT ON audit_chain BEGIN SELECT RAISE(ABORT, 'audit down'); END");
     const errs: string[] = [];
     const orig = console.error;
     console.error = (...a: unknown[]) => { errs.push(a.join(" ")); };
     let saved;
-    try { saved = ledgerUpsert(t.ctx, { kind: "note", record: note("照常保存") }); } finally { console.error = orig; }
+    try {
+      saved = ledgerUpsert(t.ctx, { kind: "note", record: note("照常保存") });
+    } finally {
+      console.error = orig;
+      db.exec("DROP TRIGGER test_audit_fail");
+    }
     assert.ok(saved.id);
     assert.ok(errs.some((m) => m.includes("[audit] 登记没写进去")), errs.join("\n"));
-    fs.rmSync(path.join(t.ctx.dataRoot, "audit"));
     assert.deepEqual(kinds(t.ctx), [`ledger:unregistered:note/${saved.id}`]);
   } finally { t.cleanup(); }
 });
 
-test("登记簿是符号链接 → 拒绝读写", () => {
+test("登记簿数据库是符号链接 → 拒绝读写,链接指向的文件不被写", () => {
   const t = tmpCtx(); try {
     const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), "vr-audit-elsewhere-"));
-    fs.writeFileSync(path.join(elsewhere, "chain.jsonl"), "");
-    fs.mkdirSync(path.join(t.ctx.dataRoot, "audit"));
-    fs.symlinkSync(path.join(elsewhere, "chain.jsonl"), chainFile(t.ctx.dataRoot));
-    assert.throws(() => auditVerify(t.ctx), (e: unknown) => e instanceof ServiceError);
+    const victim = path.join(elsewhere, "victim.sqlite3");
+    fs.writeFileSync(victim, "");
+    replaceDbWithSymlink(t.ctx.dataRoot, victim);
+    const isLink = (e: unknown) => (e as { code?: string }).code === "chain_link";
     const empty = { runs: new Map(), ledger: new Map() };
-    assert.throws(() => verifyAudit(t.ctx.dataRoot, empty), (e: unknown) => (e as { code?: string }).code === "chain_link");
-    assert.throws(() => checkHead(t.ctx.dataRoot, "a".repeat(64)), (e: unknown) => (e as { code?: string }).code === "chain_link");
-    assert.throws(() => appendAudit(t.ctx.dataRoot, [{ subject: "ledger", ref: "note/x", action: "save", content: fingerprint(1) }]));
-    assert.equal(fs.readFileSync(path.join(elsewhere, "chain.jsonl"), "utf8"), "", "链接指向的文件没被写");
+    assert.throws(() => verifyAudit(t.ctx.dataRoot, empty), isLink);
+    assert.throws(() => checkHead(t.ctx.dataRoot, "a".repeat(64)), isLink);
+    assert.throws(() => appendAudit(t.ctx.dataRoot, [{ subject: "ledger", ref: "note/x", action: "save", content: fingerprint(1) }]), isLink);
+    assert.throws(() => auditVerify(t.ctx), (e: unknown) => e instanceof ServiceError && (e.code === "chain_link" || e.code === "corrupt"));
+    assert.equal(fs.readFileSync(victim, "utf8"), "", "链接指向的文件没被写");
     fs.rmSync(elsewhere, { recursive: true, force: true });
   } finally { t.cleanup(); }
+});
 
-  // 登记簿所在的文件夹是链接:同样拒绝,而且不往链接那头写任何东西(锁文件也不写)
-  const t2 = tmpCtx(); try {
-    const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), "vr-audit-dirlink-"));
-    fs.symlinkSync(elsewhere, path.join(t2.ctx.dataRoot, "audit"));
-    const isLink = (e: unknown) => (e as { code?: string }).code === "chain_link";
-    assert.throws(() => appendAudit(t2.ctx.dataRoot, [{ subject: "ledger", ref: "note/x", action: "save", content: fingerprint(1) }]), isLink);
-    assert.throws(() => verifyAudit(t2.ctx.dataRoot, { runs: new Map(), ledger: new Map() }), isLink);
-    assert.throws(() => checkHead(t2.ctx.dataRoot, "a".repeat(64)), isLink);
-    assert.throws(() => auditVerify(t2.ctx), (e: unknown) => e instanceof ServiceError);
-    assert.deepEqual(fs.readdirSync(elsewhere), [], "链接那头一个文件都没写");
-    fs.rmSync(elsewhere, { recursive: true, force: true });
-  } finally { t2.cleanup(); }
+test("登记簿数据库损坏 → 抛 chain_corrupt,不静默当空链、不覆盖坏库", () => {
+  const t = tmpCtx(); try {
+    ledgerUpsert(t.ctx, { kind: "note", record: note("a") });
+    const dbPath = corruptDbFile(t.ctx.dataRoot, "坏掉的登记簿数据库\n");
+    const isCorrupt = (e: unknown) => (e as { code?: string }).code === "chain_corrupt";
+    assert.throws(() => verifyAudit(t.ctx.dataRoot, { runs: new Map(), ledger: new Map() }), isCorrupt);
+    assert.throws(() => checkHead(t.ctx.dataRoot, "a".repeat(64)), isCorrupt);
+    assert.throws(() => appendAudit(t.ctx.dataRoot, [{ subject: "ledger", ref: "note/x", action: "save", content: fingerprint(1) }]), isCorrupt);
+    assert.throws(() => auditVerify(t.ctx), (e: unknown) => e instanceof ServiceError && (e.code === "chain_corrupt" || e.code === "corrupt"));
+    assert.equal(fs.readFileSync(dbPath, "utf8"), "坏掉的登记簿数据库\n", "坏库保留");
+  } finally { t.cleanup(); }
 });
 
 test("防篡改接口:核对 / 补登 / 链头三条路都要鉴权,补登只认 true,链头太长或为空拒绝", async () => {
@@ -357,11 +390,11 @@ test("核对只读:跑完核对,登记簿和数据都一字不变", () => {
   const t = tmpCtx(); try {
     mkRun(t.ctx, "old");
     ledgerUpsert(t.ctx, { kind: "note", record: note("a") });
-    const before = fs.readFileSync(chainFile(t.ctx.dataRoot), "utf8");
+    const before = auditRows(t.ctx.dataRoot);
     const r = verifyAudit(t.ctx.dataRoot, { runs: new Map([["old", { dir: path.join(t.ctx.dataRoot, "runs", "old"), finished: true }]]), ledger: new Map() });
     assert.equal(r.issues.length, 2);
     auditVerify(t.ctx);
-    assert.equal(fs.readFileSync(chainFile(t.ctx.dataRoot), "utf8"), before);
+    assert.deepEqual(auditRows(t.ctx.dataRoot), before);
     assert.equal(formatHead({ seq: 7, at: "2026-10-09T15:20:31.000+08:00", hash: "f".repeat(64) }), `登记簿第 7 条 · 2026-10-09 15:20 · ${"f".repeat(64)}`);
   } finally { t.cleanup(); }
 });

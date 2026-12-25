@@ -8,14 +8,15 @@
  *   - 模式卡 `modes/cards.json` → `mode_card`(版本原样带过来);
  *   - AI 复盘 `reviews/<日期>.json` 与 `reviews/_versions/` 里的早版本 → `shortline_review`(每份一版,原文照搬);
  *   - 明日验证条件:每晚最后一版复盘里的条件 + `verification/<日期>.json` 里自己写的(同一读数以自己写的为准)→ `verification`;
- *   - 盘中快照 `intraday/<日期>/<时点>.json` → 新版快照文件(换成新格式,新版已有的时点不覆盖);
+ *   - 盘中快照 `intraday/<日期>/<时点>.json` → 新版盘中快照(主库 intraday_snapshots,只新建不覆盖);
  *   - 个股深挖 `deepdive/` → 研究记录(`note`,分类「多空辩论」)。
  * 不导的(预览里逐项说明):方向命中评估、涨停池存档、各种缓存、龙头缓存、回测结果、周报缓存、被拒 / 备份 / 废弃的复盘。
  *
  * 🔴 旧目录只读:不改、不删、不挪。
  * 🔴 重复导入不重复写:每条都带 `migrated_from`(`va:` 开头,记旧数据里的 id 或日期),已导过的跳过。
  *    中途断掉的(成交写了、标注没写)再导一次会补上标注;一条旧记录的成交只剩一部分的(删过)不再导,说明原因。
- * 🔴 真写之前先把要写的台账文件原样复制到 `ledger/旧版导入备份-日期/`,附恢复说明;盘中快照只新建文件、从不覆盖。
+ * 🔴 真写之前先在 `ledger_backups` 备份涉及种类的当前记录(id 沿用 `ledger/旧版导入备份-日期` 格式);
+ *    盘中快照走 intraday 仓储(主库 `intraday_snapshots`),只新建、从不覆盖。
  * 🔴 个人交易数据只在本机接口里给页面看,不进 AI、不进 MCP(和交易日志同口径);预览也只列代码和日期,不列金额。
  * ⚠️ 导入的复盘没按新版规则重新核对数字和证据,页面标「旧版导入」。旧版的复盘不分「盘中 / 收盘后」,
  *    这里按写完时刻是否晚于那天 15:00 判定。
@@ -24,14 +25,11 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { localClock } from "../notify.ts";
 import { nowIso } from "../fsutil.ts";
-import type { LedgerRecord } from "../ledger.ts";
+import { LedgerError, listRecords, saveLedgerBackup, type LedgerRecord } from "../ledger.ts";
 import { ServiceError, ledgerCheck, ledgerInsertMany, ledgerSnapshot, safePath, type ServiceContext } from "../service.ts";
-import { PRODUCT_NAME } from "../brand.ts";
 import { backupDir } from "./holdings_view.ts";
 import { B_SHARE, B_SHARE_UNSUPPORTED, tradeOf, type Trade } from "./holdings.ts";
-import { SCHEDULE_TZ } from "./schedule.ts";
 import { PLAYBOOKS, RULE_KEYS, ruleProblem, type RuleKey } from "./journal/defs.ts";
 import { FEE_KEYS, feeProblem } from "./journal/fees.ts";
 import { MODE_CHANGES_MAX, MODE_KIND, MODE_NAME_MAX, MODE_TEXT_FIELDS, MODE_TEXT_MAX, MODE_VERSIONS_MAX } from "./journal/modes.ts";
@@ -39,7 +37,7 @@ import { pyRound, realDay } from "./journal/num.ts";
 import { buildRows, tagOf } from "./journal/rows.ts";
 import { JOURNAL_ONLY_STOCKS, buildEpisodes, isJournalSymbol } from "./journal/episodes.ts";
 import { settingsOf } from "./journal/view.ts";
-import { INTRADAY_DIR_REL, SLOTS, SCHEMA as SNAPSHOT_SCHEMA, driftMinutes, validWindow, writeNewJson, type Cohort, type LiveCounts, type Slot, type Snapshot, type TierStat, type TopBoard } from "./shortline/intraday.ts";
+import { INTRADAY_DIR_REL, SLOTS, SCHEMA as SNAPSHOT_SCHEMA, driftMinutes, snapshotExists, validWindow, writeSnapshot, type Cohort, type LiveCounts, type Slot, type Snapshot, type TierStat, type TopBoard } from "./shortline/intraday.ts";
 import { CITED_MAX, REVIEW_SECTIONS, SECTION_TEXT_MAX } from "./shortline/review_defs.ts";
 import { VERIFY_METRIC_KEYS, type Direction } from "./shortline/verify_metrics.ts";
 
@@ -739,7 +737,7 @@ function planSnapshots(ctx: ServiceContext, dir: string, g: Group): ImportPlan["
       const slot = `${m[1]}:${m[2]}`;
       if (!(SLOTS as readonly string[]).includes(slot)) { g.skipped.push({ what: `${day} ${slot}`, why: "不是新版认的时点(09:25 / 09:35 / 10:00 / 11:30 / 14:00 / 15:00)" }); continue; }
       const dest = safePath(ctx, INTRADAY_DIR_REL, day, f);
-      if (fs.existsSync(dest)) { g.already++; continue; }
+      if (snapshotExists(ctx.dataRoot, day, slot)) { g.already++; continue; }
       const r = readJson(path.join(base, day, f));
       if (!r) continue;
       if ("why" in r) { g.skipped.push({ what: `${day} ${slot}`, why: r.why }); continue; }
@@ -884,31 +882,25 @@ const KIND_LABELS: Record<string, string> = {
 };
 
 function backup(ctx: ServiceContext, now: Date, kinds: readonly string[], snapshots: number): string {
-  const dir = backupDir(ctx, now, VA_IMPORT_BACKUP_PREFIX);
-  fs.mkdirSync(dir, { recursive: true });
-  const copied: string[] = [], absent: string[] = [];
-  for (const k of kinds) {
-    const src = safePath(ctx, "ledger", `${k}.json`);
-    if (fs.existsSync(src)) { fs.copyFileSync(src, path.join(dir, `${k}.json`), fs.constants.COPYFILE_EXCL); copied.push(k); } else absent.push(k);
+  const id = backupDir(ctx, now, VA_IMPORT_BACKUP_PREFIX);
+  try {
+    // 涉及的每种 kind 都存一份(导入前没有的存空数组),payload 即导入前的记录快照
+    const payload: Record<string, LedgerRecord[]> = {};
+    for (const k of kinds) payload[k] = listRecords(ctx.dataRoot, k);
+    const snapNote = snapshots
+      ? `;这次新建了 ${snapshots} 个盘中快照文件(只新建、没覆盖任何已有文件)`
+      : "";
+    saveLedgerBackup(ctx.dataRoot, {
+      id,
+      reason: `从旧版导入数据(交易日志、模式卡、AI 复盘、明日验证、个股深挖等)${snapNote}`,
+      createdAt: nowIso(now),
+      payload,
+    });
+  } catch (e) {
+    if (e instanceof LedgerError) throw new ServiceError(e.code, e.message);
+    throw e;
   }
-  const at = localClock(now, SCHEDULE_TZ);
-  const lines = [
-    `# ${VA_IMPORT_BACKUP_PREFIX}`, "",
-    `时间:${at.day} ${at.hm}(${SCHEDULE_TZ})`,
-    "原因:从旧版导入数据(交易日志、模式卡、AI 复盘、明日验证、个股深挖等)", "",
-    "这个文件夹里是导入前的原样文件:",
-    ...copied.map((k) => `- ${k}.json:${KIND_LABELS[k] ?? k}`),
-    ...(absent.length ? [`- 导入前还没有:${absent.map((k) => `${k}.json(${KIND_LABELS[k] ?? k})`).join("、")}`] : []),
-    "",
-    `恢复:先退出 ${PRODUCT_NAME},把这里的文件复制回上一级 ledger 文件夹、覆盖同名文件;`
-      + (absent.length ? `导入前没有的(${absent.map((k) => `${k}.json`).join("、")})从 ledger 里删掉;` : "") + "再打开就回到导入前。",
-    ...(snapshots ? ["", `盘中快照:这次新建了 ${snapshots} 个快照文件(在 shortline/intraday 下按日期分的文件夹里,带「从旧版导入」字样),只新建、没覆盖任何已有文件;不要的话直接删掉那几个文件。`] : []),
-    "",
-    "旧版的数据目录没有动过。",
-    "",
-  ];
-  fs.writeFileSync(path.join(dir, "README.md"), lines.join("\n"), { flag: "wx" });
-  return path.relative(path.resolve(ctx.dataRoot), dir).split(path.sep).join("/");
+  return id;
 }
 
 /**
@@ -951,9 +943,9 @@ export function runImport(ctx: ServiceContext, dir: string, now = new Date()): I
   for (const [kind, rs] of Object.entries(plan.records)) write(kind, rs);
   let made = 0;
   for (const s of plan.snapshots) {
-    // 只新建、绝不覆盖(和定时存档同一个写法)
+    // 只新建、绝不覆盖(和定时存档同一个写法;主库 ON CONFLICT DO NOTHING)
     try {
-      if (writeNewJson(s.file, s.snapshot)) made++;
+      if (writeSnapshot(ctx.dataRoot, s.date, s.slot, s.snapshot)) made++;
       else result.failed.push({ what: `${s.date} ${s.slot} 的盘中快照`, why: "新版这个时点刚好已经有快照了,没覆盖" });
     } catch (e) {
       result.failed.push({ what: `${s.date} ${s.slot} 的盘中快照`, why: e instanceof Error ? e.message : String(e) });

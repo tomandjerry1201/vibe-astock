@@ -10,6 +10,8 @@ import "../src/finance/register_tasks.ts";
 import { detectPython } from "../src/init.ts";
 import { ServiceError, type ServiceContext } from "../src/service.ts";
 import { listViews } from "../src/views.ts";
+import { snapshotKey, writeSnapshot } from "../src/snapshot.ts";
+import { cleanupDataRoot } from "./helpers/storage.ts";
 import { DAYS_MAX, MIN_SAMPLES, READINGS, SOURCE_RETENTION_DAYS, contextFor, diffFor, percentile, shortlineHistory, valuesOf, type Values } from "../src/finance/shortline/history.ts";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -149,7 +151,7 @@ function fakeCtx(): ServiceContext & { setCfg(c: Cfg): void; calls(): Call[] } {
   };
 }
 const run = (ctx: ServiceContext, query: Record<string, string>, now: string) => shortlineHistory(ctx, query, new AbortController().signal, new Date(now));
-const cleanup = (ctx: ServiceContext) => fs.rmSync(ctx.repoRoot, { recursive: true, force: true });
+const cleanup = (ctx: ServiceContext) => { cleanupDataRoot(ctx.dataRoot); fs.rmSync(ctx.repoRoot, { recursive: true, force: true }); };
 const dailyCalls = (calls: Call[]) => calls.filter((c) => c.ep === "cn_shortline_daily").map((c) => c.args.date ?? "");
 const day = (lu: number) => ({ limit_up_count: lu, ladder_highest: 5, broken_rate: 0.2, money_effect_median_ret: 1.0, loss_deep5_count: 5, promotion_rate: 0.25 });
 
@@ -222,13 +224,16 @@ test(`超过东财保留期(${SOURCE_RETENTION_DAYS} 天)又没缓存的日子:�
     assert.deepEqual(dailyCalls(ctx.calls()).sort(), ["2026-09-14", "2026-10-09"], "09-12 以前的日子(早于 10-10 往回 28 天)只读缓存");
     assert.deepEqual(r.series.filter((s) => s.status === "missing").map((s) => [s.date, s.note]),
       [["2026-09-01", "超过东财保留期,当时也没缓存"], ["2026-09-02", "超过东财保留期,当时也没缓存"], ["2026-09-11", "超过东财保留期,当时也没缓存"]]);
-    // 那几天当初取到过(快照还在)→ 照用,历史越积越长
-    const early = fakeCtx();
-    try {
-      early.setCfg({ klines: K.slice(0, 2), daily: { "2026-09-01": day(30), "2026-09-02": day(31) } });
-      await run(early, { date: "2026-09-02", days: "5" }, "2026-09-02T08:00:00Z");
-      fs.cpSync(path.join(early.dataRoot, "snapshots"), path.join(ctx.dataRoot, "snapshots"), { recursive: true });
-    } finally { cleanup(early); }
+    // 那几天当初取到过(快照还在) → 照用,历史越积越长(经同一快照层播种,不依赖底层文件或 SQLite 布局)
+    for (const [d, lu] of [["2026-09-01", 30], ["2026-09-02", 31]] as const) {
+      const evidence = Object.entries(day(lu)).map(([field, value]) => ({
+        field, value, ...(field === "promotion_rate" ? { record_key: "1进2" } : {}),
+      }));
+      writeSnapshot(ctx.dataRoot, snapshotKey("cn_shortline_daily", "", { date: d }), { endpoint: "cn_shortline_daily", symbol: "" }, {
+        envelope: { status: "ok", extra: { settled: true }, evidence },
+        exit_code: 0, out_dir: "mcp/default", duration_ms: 0, stderr_tail: "", cached: false, fetched_at: "2026-09-02T08:00:00.000Z",
+      }, () => true);
+    }
     const r2 = await run(ctx, { date: "2026-10-09", days: "5" }, "2026-10-10T08:00:00Z");
     assert.deepEqual(r2.series.filter((s) => s.status === "ok").map((s) => [s.date, s.cached, s.values.limit_up]),
       [["2026-09-01", true, 30], ["2026-09-02", true, 31], ["2026-09-14", true, 50], ["2026-10-09", true, 50]]);

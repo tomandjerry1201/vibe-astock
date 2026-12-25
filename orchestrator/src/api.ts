@@ -522,6 +522,16 @@ async function main(): Promise<void> {
   const loopback = isLoopbackHost(host);
   if (!loopback && !process.env.VRA_API_TOKEN) { console.error("[api] 非回环地址绑定必须显式设置 VRA_API_TOKEN"); process.exit(2); }
   const ctx = serviceContext();
+  // C-04：首次启动且主库不存在时，把旧 JSON 一次性迁移进 SQLite；失败则不启动、不覆盖旧文件。
+  // 动态 import 垂类迁移模块：api.ts 属于 Core，不能在顶层静态 import finance/。
+  {
+    const migration = await import("./finance/legacy_migration.ts");
+    const result = migration.autoMigrateOnStart(ctx.dataRoot);
+    if (result.status === "failed") {
+      throw new Error(`旧 JSON 数据迁移失败，未启动服务：${result.message}（旧文件与备份已保留）`);
+    }
+    if (result.status === "migrated") console.error(`[api] ${result.message}`);
+  }
   loadSavedAgentPaths(ctx.dataRoot);
   const tk = resolveToken(ctx);
   const srv = createApiServer(ctx, { token: tk.token, cookieLogin: loopback });

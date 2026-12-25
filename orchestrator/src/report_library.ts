@@ -3,17 +3,19 @@
  *
  * 这层只负责“文件成为可检索知识”，不做垂类判断，也不把正文当指令：
  * - 原文件与提取文本都只写进 <dataRoot>/knowledge/reports/
- * - manifest 只放元数据与相对路径，不放正文
+ * - 索引（主库 reports / report_symbols 表）只放元数据与相对路径，不放正文
  * - PDF 用 Mozilla PDF.js，DOCX 用 Mammoth；纯文本直接按 UTF-8 读取
  * - 搜索结果带报告 id / 文件名 / 页码，供 Agent 明确引用
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 
 import mammoth from "mammoth";
 import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 
+import { DbError, getMeta, openDb, setMeta, tx } from "./db.ts";
 import { atomicWrite, NOFOLLOW_FLAG } from "./fsutil.ts";
 import { currentPlugin } from "./plugin.ts";
 import { splitPageContext } from "./page_context.ts";
@@ -23,7 +25,9 @@ export const REPORT_MAX_TEXT_CHARS = 1_000_000;
 export const REPORT_CONTEXT_MAX_CHARS = 12_000;
 const REPORT_ID_RE = /^[0-9a-f]{32}$/;
 // 3:主体代码提取扩到 4 / 9 开头的号段。改了提取规则就要升版本,否则旧索引里的资料永远识别不出来(Codex r25 P2)
-const REPORT_INDEX_VERSION = 3;
+export const REPORT_INDEX_VERSION = 3;
+/** meta 表里记资料索引版本的键(迁移工具按同一键写入) */
+export const REPORT_INDEX_VERSION_KEY = "report_index_version";
 const SUPPORTED = new Set([".pdf", ".docx", ".txt", ".md", ".markdown", ".csv"]);
 
 export class ReportLibraryError extends Error {
@@ -83,7 +87,45 @@ type Extracted = { text: string; pages: number | null; truncated: boolean };
 
 const dataBase = (dataRoot: string) => fs.existsSync(dataRoot) ? fs.realpathSync(dataRoot) : path.resolve(dataRoot);
 const rootOf = (dataRoot: string) => path.join(dataBase(dataRoot), "knowledge", "reports");
-const indexPath = (dataRoot: string) => path.join(rootOf(dataRoot), "manifest.json");
+const DB_FILE_NAME = "data.sqlite3";
+
+function reportDbExists(dataRoot: string): boolean {
+  try { fs.lstatSync(path.join(dataBase(dataRoot), DB_FILE_NAME)); return true; }
+  catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return false;
+    throw e;
+  }
+}
+
+function mapReportDbError(error: unknown, where: string): never {
+  if (error instanceof ReportLibraryError) throw error;
+  if (error instanceof DbError) {
+    if (error.code === "db_symlink" || error.code === "db_not_regular_file") {
+      throw new ReportLibraryError("report_path_symlink", "资料目录中存在符号链接，已拒绝访问");
+    }
+    throw new ReportLibraryError("report_index_corrupt", `资料索引数据库不可用或已损坏（${where}）：${error.message}；原数据库没有被改动，请先人工检查数据目录 data.sqlite3`);
+  }
+  throw error;
+}
+
+function openReportDb(dataRoot: string): DatabaseSync {
+  try { return openDb(dataRoot); } catch (e) { mapReportDbError(e, "打开数据库"); }
+}
+
+function readReportDb(dataRoot: string): DatabaseSync | null {
+  if (!reportDbExists(dataRoot)) return null;
+  return openReportDb(dataRoot);
+}
+
+function withReportWriteDb<T>(dataRoot: string, fn: (db: DatabaseSync) => T): T {
+  const db = openReportDb(dataRoot);
+  try { return tx(db, () => fn(db)); } catch (e) { mapReportDbError(e, "更新索引"); }
+}
+
+function indexCorrupt(why: string): never {
+  throw new ReportLibraryError("report_index_corrupt", `资料索引已损坏（${why}）；原数据库没有被改动，请先人工检查数据目录 data.sqlite3`);
+}
 
 /** 用户数据区也可能被塞进符号链接；原文件写入 / 下载 / 删除都不能因此越出 dataRoot。 */
 function rejectSymlinks(dataRoot: string, target: string): void {
@@ -202,33 +244,71 @@ function validRecord(v: unknown): v is ReportRecord {
     Array.isArray(r.symbols) && r.symbols.every((x) => typeof x === "string");
 }
 
+function recordFromRow(row: Record<string, unknown>, symbols: string[]): ReportRecord {
+  if (row.truncated !== 0 && row.truncated !== 1) indexCorrupt(`reports 行 ${String(row.id)} 的 truncated 不是 0/1`);
+  const rec = {
+    id: row.id, name: row.name, ext: row.ext, size: row.size, ts: row.ts,
+    uploaded_at: row.uploaded_at, sha256: row.sha256, file: row.file, text_file: row.text_file,
+    chars: row.chars, pages: row.pages === null || row.pages === undefined ? null : row.pages,
+    truncated: row.truncated === 1, symbols,
+  } as ReportRecord;
+  if (!validRecord(rec)) indexCorrupt(`reports 行 ${String(row.id)} 结构不完整`);
+  return rec;
+}
+
+function readReportsFromDb(db: DatabaseSync): ReportRecord[] {
+  const rows = db.prepare(
+    "SELECT id, name, ext, size, ts, uploaded_at, sha256, file, text_file, chars, pages, truncated FROM reports ORDER BY rowid ASC",
+  ).all() as Array<Record<string, unknown>>;
+  const symRows = db.prepare("SELECT report_id, symbol FROM report_symbols ORDER BY rowid ASC").all() as Array<Record<string, unknown>>;
+  const byId = new Map<string, string[]>();
+  for (const s of symRows) {
+    if (typeof s.report_id !== "string" || typeof s.symbol !== "string") indexCorrupt("report_symbols 行结构不完整");
+    const list = byId.get(s.report_id) ?? [];
+    list.push(s.symbol);
+    byId.set(s.report_id, list);
+  }
+  return rows.map((row) => recordFromRow(row, byId.get(String(row.id)) ?? []));
+}
+
 function loadIndex(dataRoot: string): ReportIndex {
-  const p = indexPath(dataRoot);
-  rejectSymlinks(dataRoot, p);
-  if (!fs.existsSync(p)) return { schema_version: REPORT_INDEX_VERSION, reports: [] };
-  let parsed: unknown;
-  try { parsed = JSON.parse(fs.readFileSync(p, "utf8")); }
-  catch { throw new ReportLibraryError("report_index_corrupt", "资料索引已损坏；原文件没有被改动，请先人工检查 manifest.json"); }
-  const idx = parsed as Partial<ReportIndex> | null;
-  const version = typeof idx?.schema_version === "number" ? idx.schema_version : NaN;
-  // 版本号是离散整数:1.5 / 2.5 这种畸形值不能当合法版本静默迁移(Codex r28 P2)
-  if (!Number.isInteger(version) || !(version >= 1 && version <= REPORT_INDEX_VERSION) || !Array.isArray(idx?.reports) || !idx.reports.every(validRecord)) {
-    throw new ReportLibraryError("report_index_corrupt", "资料索引格式不完整；原文件没有被改动，请先人工检查 manifest.json");
+  const db = readReportDb(dataRoot);
+  if (!db) return { schema_version: REPORT_INDEX_VERSION, reports: [] };
+  try {
+    const reports = readReportsFromDb(db);
+    const versionRaw = getMeta(db, REPORT_INDEX_VERSION_KEY);
+    if (versionRaw === null) {
+      if (!reports.length) return { schema_version: REPORT_INDEX_VERSION, reports: [] };
+      indexCorrupt("缺少 report_index_version 版本记录");
+    }
+    // 版本号是离散整数:1.5 / 2.5 这种畸形值不能当合法版本静默迁移(Codex r28 P2)
+    if (!/^\d+$/.test(versionRaw)) indexCorrupt("report_index_version 不是整数");
+    const version = Number(versionRaw);
+    if (!Number.isInteger(version) || !(version >= 1 && version <= REPORT_INDEX_VERSION)) indexCorrupt("report_index_version 不在支持范围");
+    if (version < REPORT_INDEX_VERSION) {
+      // 老版本索引:按当前规则重算每份资料的主体代码,再以当前版本落库
+      const migrated = reports.map((rec) => {
+        const textPath = inside(dataRoot, rec.text_file);
+        const symbols = fs.existsSync(textPath) && fs.lstatSync(textPath).isFile()
+          ? symbolsOf(rec.name, fs.readFileSync(textPath, "utf8"))
+          : rec.symbols;
+        return { ...rec, symbols };
+      });
+      withReportWriteDb(dataRoot, (wdb) => {
+        const del = wdb.prepare("DELETE FROM report_symbols WHERE report_id = ?");
+        const ins = wdb.prepare("INSERT OR IGNORE INTO report_symbols (report_id, symbol) VALUES (?, ?)");
+        for (const rec of migrated) {
+          del.run(rec.id);
+          for (const sym of rec.symbols) ins.run(rec.id, sym);
+        }
+        setMeta(wdb, REPORT_INDEX_VERSION_KEY, String(REPORT_INDEX_VERSION));
+      });
+      return { schema_version: REPORT_INDEX_VERSION, reports: migrated };
+    }
+    return { schema_version: version, reports };
+  } catch (e) {
+    mapReportDbError(e, "读取资料索引");
   }
-  if (version < REPORT_INDEX_VERSION) {
-    // 老版本索引:按当前规则重算每份资料的主体代码,再以当前版本落盘
-    const reports = idx.reports.map((rec) => {
-      const textPath = inside(dataRoot, rec.text_file);
-      const symbols = fs.existsSync(textPath) && fs.lstatSync(textPath).isFile()
-        ? symbolsOf(rec.name, fs.readFileSync(textPath, "utf8"))
-        : rec.symbols;
-      return { ...rec, symbols };
-    });
-    const migrated: ReportIndex = { schema_version: REPORT_INDEX_VERSION, reports };
-    atomicWrite(p, JSON.stringify(migrated, null, 2) + "\n");
-    return migrated;
-  }
-  return idx as ReportIndex;
 }
 
 function inside(dataRoot: string, rel: string): string {
@@ -258,6 +338,13 @@ async function mutate<T>(work: () => Promise<T>): Promise<T> {
   finally { release(); }
 }
 
+/** 测试用:清掉进程内互斥队列 */
+export function resetReportLibraryForTests(): void { mutationTail = Promise.resolve(); }
+
+function unlinkQuietly(...paths: string[]): void {
+  for (const p of paths) { try { if (fs.existsSync(p)) fs.unlinkSync(p); } catch { /* 保留原错误 */ } }
+}
+
 export async function addReport(dataRoot: string, input: { name: unknown; content: unknown }): Promise<ReportRecord> {
   const name = cleanName(input.name);
   const ext = extOf(name);
@@ -280,13 +367,32 @@ export async function addReport(dataRoot: string, input: { name: unknown; conten
     const filePath = inside(dataRoot, file);
     const textPath = inside(dataRoot, textFile);
     try {
+      // 先写文件,再在事务里写索引;任何一步失败都删掉刚写的文件
       atomicWrite(filePath, buf);
       atomicWrite(textPath, extracted.text + "\n");
-      const manifest = indexPath(dataRoot);
-      rejectSymlinks(dataRoot, manifest);
-      atomicWrite(manifest, JSON.stringify({ schema_version: REPORT_INDEX_VERSION, reports: [...idx.reports, rec] }, null, 2) + "\n");
+      const result = withReportWriteDb(dataRoot, (db): { kind: "existing"; rec: ReportRecord } | { kind: "inserted" } => {
+        // 跨进程并发上传同一文件:在写事务里再核对一次哈希
+        const row = db.prepare("SELECT id FROM reports WHERE sha256 = ? ORDER BY rowid ASC LIMIT 1").get(sha256) as { id?: unknown } | undefined;
+        if (row && typeof row.id === "string") {
+          const dup = readReportsFromDb(db).find((r) => r.id === row.id);
+          if (!dup) indexCorrupt("同哈希记录读不出来");
+          return { kind: "existing", rec: dup };
+        }
+        db.prepare(
+          "INSERT INTO reports (id, name, ext, size, ts, uploaded_at, sha256, file, text_file, chars, pages, truncated) " +
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ).run(rec.id, rec.name, rec.ext, rec.size, rec.ts, rec.uploaded_at, rec.sha256, rec.file, rec.text_file, rec.chars, rec.pages, rec.truncated ? 1 : 0);
+        const ins = db.prepare("INSERT OR IGNORE INTO report_symbols (report_id, symbol) VALUES (?, ?)");
+        for (const sym of rec.symbols) ins.run(rec.id, sym);
+        setMeta(db, REPORT_INDEX_VERSION_KEY, String(REPORT_INDEX_VERSION));
+        return { kind: "inserted" };
+      });
+      if (result.kind === "existing") {
+        unlinkQuietly(filePath, textPath);
+        return result.rec;
+      }
     } catch (e) {
-      for (const p of [filePath, textPath]) { try { if (fs.existsSync(p)) fs.unlinkSync(p); } catch { /* 保留原错误 */ } }
+      unlinkQuietly(filePath, textPath);
       throw e;
     }
     return rec;
@@ -304,7 +410,6 @@ export async function removeReport(dataRoot: string, id: unknown): Promise<boole
     const idx = loadIndex(dataRoot);
     const rec = idx.reports.find((r) => r.id === reportId);
     if (!rec) return false;
-    const next = idx.reports.filter((r) => r.id !== reportId);
     const originals = [rec.file, rec.text_file].map((rel) => inside(dataRoot, rel));
     const moved: { from: string; to: string }[] = [];
     try {
@@ -314,14 +419,14 @@ export async function removeReport(dataRoot: string, id: unknown): Promise<boole
         fs.renameSync(from, to);
         moved.push({ from, to });
       }
-      const manifest = indexPath(dataRoot);
-      rejectSymlinks(dataRoot, manifest);
-      atomicWrite(manifest, JSON.stringify({ schema_version: REPORT_INDEX_VERSION, reports: next }, null, 2) + "\n");
+      withReportWriteDb(dataRoot, (db) => {
+        db.prepare("DELETE FROM reports WHERE id = ?").run(reportId);
+      });
     } catch (e) {
       for (const pair of moved.reverse()) { try { if (fs.existsSync(pair.to)) fs.renameSync(pair.to, pair.from); } catch { /* 保留原错误 */ } }
       throw e;
     }
-    for (const pair of moved) { try { if (fs.existsSync(pair.to)) fs.unlinkSync(pair.to); } catch { /* manifest 已提交，残留隐藏文件可人工清理 */ } }
+    for (const pair of moved) { try { if (fs.existsSync(pair.to)) fs.unlinkSync(pair.to); } catch { /* 索引已提交，残留隐藏文件可人工清理 */ } }
     return true;
   });
 }

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import "../src/finance/register.ts";
@@ -14,6 +14,9 @@ import { detectPython } from "../src/init.ts";
 import type { LedgerRecord } from "../src/ledger.ts";
 import { ServiceError, ledgerList, type ServiceContext } from "../src/service.ts";
 import { listViews } from "../src/views.ts";
+import { cleanupDataRoot, resetStorage, seedLedger, testDb } from "./helpers/storage.ts";
+
+after(() => resetStorage());
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const PY = process.env.VRA_PYTHON ?? detectPython(REPO) ?? detectPython(path.join(REPO, "..")) ?? "python3";
@@ -177,12 +180,16 @@ function fakeCtx(): ServiceContext & { setCfg(c: Cfg): void; calls(): Call[]; wr
     repoRoot: repo, dataRoot, python: PY, node: process.execPath,
     setCfg: (c) => fs.writeFileSync(path.join(repo, "cfg.json"), JSON.stringify(c)),
     calls: () => { try { return fs.readFileSync(path.join(repo, "calls.log"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as Call); } catch { return []; } },
-    // 直接写台账文件:要控制 updated_at(事后与否)
-    writeItems: (rs) => fs.writeFileSync(path.join(dataRoot, "ledger", "verification.json"), JSON.stringify({ schema_version: 1, kind: "verification",
-      records: rs.map((r, i) => ({ id: `v${i}`, kind: "verification", created_at: r.updated_at ?? "2026-09-01T20:00:00.000+08:00", updated_at: "2026-09-01T20:00:00.000+08:00", ...r })) })),
+    // 直接写台账记录:要控制 updated_at(事后与否)
+    writeItems: (rs) => {
+      seedLedger(dataRoot, "verification", rs.map((r, i) => {
+        const at = typeof r.updated_at === "string" ? r.updated_at : "2026-09-01T20:00:00.000+08:00";
+        return { id: `v${i}`, ...r, created_at: at, updated_at: at };
+      }), { clear: true });
+    },
   };
 }
-const cleanup = (ctx: ServiceContext) => fs.rmSync(ctx.repoRoot, { recursive: true, force: true });
+const cleanup = (ctx: ServiceContext) => { cleanupDataRoot(ctx.dataRoot); fs.rmSync(ctx.repoRoot, { recursive: true, force: true }); };
 const run = (ctx: ServiceContext, q: Record<string, string>, now: string) => shortlineVerify(ctx, q, new AbortController().signal, new Date(now));
 const act = (ctx: ServiceContext, body: Record<string, unknown>, now: string) => shortlineVerifyAct(ctx, body, new AbortController().signal, new Date(now));
 const day = (lu: number, br = 0.2) => ({ limit_up_count: lu, ladder_highest: 5, broken_rate: br, money_effect_median_ret: 1.0, loss_deep5_count: 5, promotion_rate: 0.25 });
@@ -341,32 +348,25 @@ test("写条件:整晚替换;没变的不重写;下一场开盘后不收;不是�
   } finally { cleanup(ctx); }
 });
 
-test("🔴 写条件整晚只落一次盘:写盘失败时原来那晚一条不少(审计 2026-10-11 Codex 范围 2 第 4 条)", async () => {
+test("🔴 写条件整晚一个事务:换整组删+加在一次替换里,写库失败时原来那晚一条不少(审计 2026-10-11 Codex 范围 2 第 4 条)", async () => {
   const ctx = fakeCtx();
   const list = () => ledgerList(ctx, "verification").verification!;
-  const ledgerDir = path.resolve(ctx.dataRoot, "ledger");
-  const realRename = fs.renameSync;
-  let writes = 0;
-  let failFirst = false;
   try {
     ctx.setCfg({ klines: K });
     await act(ctx, { action: "save", date: "2026-10-09", items: [{ metric: "limit_up_count", direction: "up", reason: "A" }, { metric: "broken_rate", direction: "down" }] }, "2026-10-09T12:00:00Z");
-    fs.renameSync = ((from: fs.PathLike, to: fs.PathLike) => {
-      if (String(to).startsWith(ledgerDir + path.sep)) {
-        writes++;
-        if (failFirst) throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
-      }
-      return realRename(from, to);
-    }) as typeof fs.renameSync;
-    // 换成完全不同的两条(要删两条、加两条):只许写一次
+    // 换成完全不同的两条(要删两条、加两条):同一次整组替换
     await act(ctx, { action: "save", date: "2026-10-09", items: [{ metric: "highest_board", direction: "flat" }, { metric: "market_limit_down", direction: "up" }] }, "2026-10-09T12:10:00Z");
-    assert.equal(writes, 1, "删和加在同一次写盘里");
     assert.deepEqual(list().map((x) => x.metric).sort(), ["highest_board", "market_limit_down"]);
-    // 磁盘写失败:这晚原样不动,不会只剩一半
-    failFirst = true;
-    await assert.rejects(act(ctx, { action: "save", date: "2026-10-09", items: [{ metric: "limit_up_count", direction: "down" }] }, "2026-10-09T12:20:00Z"));
+    // 数据库写入失败(触发器模拟 ENOSPC):删+加同一事务回滚,这晚原样不动、不会只剩一半
+    const db = testDb(ctx.dataRoot);
+    db.exec("CREATE TRIGGER test_verify_fail BEFORE INSERT ON ledger_records WHEN NEW.kind = 'verification' BEGIN SELECT RAISE(ABORT, 'ENOSPC'); END");
+    try {
+      await assert.rejects(act(ctx, { action: "save", date: "2026-10-09", items: [{ metric: "limit_up_count", direction: "down" }] }, "2026-10-09T12:20:00Z"));
+    } finally {
+      db.exec("DROP TRIGGER test_verify_fail");
+    }
     assert.deepEqual(list().map((x) => x.metric).sort(), ["highest_board", "market_limit_down"]);
-  } finally { fs.renameSync = realRename; cleanup(ctx); }
+  } finally { cleanup(ctx); }
 });
 
 test("写条件:今天是工作日、日 K 还没有今天也放行;日 K 取不到放行(对账时照样查事后)", async () => {

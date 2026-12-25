@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import "../src/finance/register.ts";
@@ -15,15 +15,20 @@ import { TaskRouter } from "../src/task_router.ts";
 import { ServiceError, type ServiceContext } from "../src/service.ts";
 import { researchReportContext } from "../src/orchestrate.ts";
 import { researchFailure } from "../src/research_failure.ts";
+import { cleanupDataRoot, resetStorage, testDb } from "./helpers/storage.ts";
+
+after(() => resetStorage());
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "vra-deep-engine-"));
 const ctx = (dataRoot: string): ServiceContext => ({ repoRoot: REPO, dataRoot,
   python: process.env.VRA_PYTHON?.trim() || detectPython(REPO) || detectPython(path.join(REPO, "..")) || "python3", node: process.execPath });
+const bindingRows = (dataRoot: string, runId: string): Array<Record<string, unknown>> =>
+  testDb(dataRoot).prepare("SELECT run_id, task_id, route_fingerprint, symbol, market, report_ids, created_at FROM deep_task_runs WHERE run_id = ?").all(runId) as Array<Record<string, unknown>>;
 
 test("Deep 已知启动校验给出操作指引，但不透传异常正文", async (t) => {
   const dataRoot = tmp();
-  t.after(() => fs.rmSync(dataRoot, { recursive: true, force: true }));
+  t.after(() => cleanupDataRoot(dataRoot));
   const route = await deepRoute(dataRoot, []);
   for (const code of ["invalid_task_context", "path_symlink", "unknown"]) {
     const backend: DeepResearchBackend = {
@@ -77,16 +82,21 @@ test("Deep 适配器只启动现有六阶段入口，并把任务与材料范围
     request: { symbol: "300308", market: "SZ", endpoints: "full", knowledge: "on", run_id: events[0]!.runId },
     internal: { taskObjective: route.task.objective, reportIds: [report.id], reportRevisions: { [report.id]: reportRevision } },
   }]);
-  const binding = JSON.parse(fs.readFileSync(path.join(dataRoot, "task-runs", `${events[0]!.runId}.json`), "utf8"));
+  const rows = bindingRows(dataRoot, events[0]!.runId);
+  assert.equal(rows.length, 1, "Deep 任务绑定写入 deep_task_runs 表");
+  assert.equal(fs.existsSync(path.join(dataRoot, "task-runs")), false, "不再写 task-runs/<runId>.json");
+  const binding = { ...rows[0], schema_version: 1, report_ids: JSON.parse(String(rows[0]!.report_ids)) } as Record<string, unknown>;
   assert.equal(binding.route_fingerprint, route.routeFingerprint);
   assert.equal(binding.task_id, route.task.id);
   assert.equal(binding.symbol, "300308");
   assert.deepEqual(binding.report_ids, [report.id]);
   assert.equal(JSON.stringify(binding).includes(route.task.objective), false, "绑定账本不复制用户任务正文");
+  assert.equal(JSON.stringify(rows).includes(route.task.objective), false, "绑定表不复制用户任务正文");
   const recalled = researchReportContext({ dataRoot, symbol: "300308", taskObjective: route.task.objective,
     reportIds: [report.id], reportRevisions: { [report.id]: reportRevision } });
   assert.ok(recalled?.text.includes("收入变化"));
   assert.equal(recalled?.text.includes("未勾选秘密段落"), false, "Deep 不得按同代码扩到用户未勾选的资料");
+  cleanupDataRoot(dataRoot);
 });
 
 test("Deep 长流程在真正读取资料时复核路由版本，不会静默改读后来变化的正文", async () => {
@@ -261,7 +271,8 @@ test("既有六阶段入口同步拒绝启动时，不留下可恢复的幽灵�
   const events = [];
   for await (const event of engine.run(route)) events.push(event);
   assert.equal(events.at(-1)?.type, "failed");
-  assert.equal(fs.existsSync(path.join(dataRoot, "task-runs", `${events[0]!.runId}.json`)), false);
+  assert.equal(bindingRows(dataRoot, events[0]!.runId).length, 0, "失败启动不留幽灵绑定");
+  cleanupDataRoot(dataRoot);
 });
 
 test("Deep 认得港股 / 美股:资料里的 00700.HK、实体 AAPL 都按对应市场启动;A 股号段照旧;认不出的不猜", async () => {
@@ -288,12 +299,12 @@ test("Deep 认得港股 / 美股:资料里的 00700.HK、实体 AAPL 都按对�
       const route = await deepRoute(dataRoot, [report.id], entity);
       const t = new FinanceDeepTargetResolver(dataRoot).resolveDeepTarget(route);
       assert.deepEqual({ symbol: t.symbol, market: t.market }, want);
-    } finally { fs.rmSync(dataRoot, { recursive: true, force: true }); }
+    } finally { cleanupDataRoot(dataRoot); }
   }
   const mixed = tmp();
   try {
     const report = await addReport(mixed, { name: "腾讯-00700.HK.md", content: Buffer.from("港股 00700。", "utf8").toString("base64") });
     const route = await deepRoute(mixed, [report.id], "AAPL");
     assert.throws(() => new FinanceDeepTargetResolver(mixed).resolveDeepTarget(route), (e: unknown) => e instanceof DeepExecutionError && e.code === "deep_multiple_entities");
-  } finally { fs.rmSync(mixed, { recursive: true, force: true }); }
+  } finally { cleanupDataRoot(mixed); }
 });

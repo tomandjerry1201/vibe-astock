@@ -3,12 +3,13 @@
  *
  * - 只发一个带当前版本号的 User-Agent,不带本机任何数据;GitHub 能看到的只有请求来源 IP。
  * - 用户可在设置页关掉,或对某个版本「不再提示」;环境变量 VRA_UPDATE_CHECK=0 整个关掉(不联网)。
- * - 状态存在数据目录的 update.json(随 .local 一起走,换新文件夹复制过去就还在)。
- * - 链接一律由我们按发布的版本标签自己拼,不用接口返回的地址,也不用 update.json 里存的地址(那个文件谁都能改)。
+ * - 状态存在主库 `data.sqlite3` 的 `kv` 表(键固定 `update`;随 .local 一起走,换新文件夹复制过去就还在)。
+ * - 链接一律由我们按发布的版本标签自己拼,不用接口返回的地址,也不用库里存的地址(记录谁都能改)。
  */
 import fs from "node:fs";
 import path from "node:path";
-import { readJsonIfExists, writeJson } from "./fsutil.ts";
+import { kvGet, kvSet, openDb, tx } from "./db.ts";
+import { readJsonIfExists } from "./fsutil.ts";
 import { ServiceError } from "./service.ts";
 import { productVersion } from "./version.ts";
 import { PRODUCT_NAME, REPO_SLUG } from "./brand.ts";
@@ -20,7 +21,9 @@ export const CHECK_INTERVAL_MS = 24 * 3600 * 1000;
 export const RETRY_INTERVAL_MS = 3600 * 1000;
 export const FETCH_TIMEOUT_MS = 5000;
 const MAX_BODY_CHARS = 2_000_000;
-const STATE_FILE = "update.json";
+/** 主库 kv 表里保存更新检查状态的固定键(迁移工具用同一键) */
+export const UPDATE_STATE_KEY = "update";
+const DB_FILE_NAME = "data.sqlite3";
 
 export interface LatestRelease { version: string; tag: string; url: string; published_at: string | null }
 export interface UpdateState {
@@ -82,8 +85,23 @@ const str = (v: unknown): string | null => (typeof v === "string" && v ? v : nul
 const TAG_RE = /^v?\d{1,6}\.\d{1,6}\.\d{1,6}$/;
 export const releaseUrl = (tag: string): string => `${RELEASE_PAGE}/tag/${tag}`;
 
+function hasStateDb(dataRoot: string): boolean {
+  try {
+    const base = fs.existsSync(dataRoot) ? fs.realpathSync(dataRoot) : path.resolve(dataRoot);
+    fs.lstatSync(path.join(base, DB_FILE_NAME));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function readState(dataRoot: string): UpdateState {
-  const raw = readJsonIfExists<Record<string, unknown>>(path.join(dataRoot, STATE_FILE));
+  let raw: Record<string, unknown> | null = null;
+  try {
+    if (hasStateDb(dataRoot)) raw = kvGet<Record<string, unknown>>(openDb(dataRoot), UPDATE_STATE_KEY);
+  } catch {
+    raw = null;  // 坏状态按默认(与旧 JSON 读不出 / 解析不了同口径)
+  }
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ...DEFAULT_STATE };
   const l = raw.latest as Record<string, unknown> | null | undefined;
   // 存的地址不用:按标签重拼;标签和版本号对不上就当没有
@@ -100,8 +118,8 @@ function readState(dataRoot: string): UpdateState {
 }
 
 function writeState(dataRoot: string, s: UpdateState): void {
-  fs.mkdirSync(dataRoot, { recursive: true });
-  writeJson(path.join(dataRoot, STATE_FILE), s);
+  const db = openDb(dataRoot);
+  tx(db, () => { kvSet(db, UPDATE_STATE_KEY, s); });
 }
 
 function view(d: UpdateDeps, s: UpdateState): UpdateView {

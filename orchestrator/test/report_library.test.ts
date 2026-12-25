@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 
 import { FINANCE_PLUGIN } from "../src/finance/register.ts";
 import { reportContextAsync, searchReportsAsync } from "../src/report_library.ts";
@@ -11,9 +11,23 @@ import type { ReportRecallPlan, ReportRecord } from "../src/report_library.ts";
 
 /** 召回计划只比 reason 与 reportIds;query 由各用例按需单独断言 */
 const planOf = (p: ReportRecallPlan | null) => (p ? { reason: p.reason, ...(p.reportIds ? { reportIds: p.reportIds } : {}) } : null);
-import { ReportLibraryError, addReport, listReports, removeReport, reportCitationErrors, reportCitations, reportContext, reportFile, reportRecallPlan, reportsForSymbol, searchReports } from "../src/report_library.ts";
+import {
+  ReportLibraryError, addReport, listReports, removeReport, reportCitationErrors, reportCitations, reportContext, reportFile,
+  reportRecallPlan, reportsForSymbol, resetReportLibraryForTests, searchReports,
+} from "../src/report_library.ts";
+import { cleanupDataRoot, corruptDbFile, execSql, resetStorage, testDb } from "./helpers/storage.ts";
 
-const tmp = (): string => fs.mkdtempSync(path.join(os.tmpdir(), "vra-reports-"));
+const roots: string[] = [];
+const tmp = (): string => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "vra-reports-"));
+  roots.push(root);
+  return root;
+};
+after(() => {
+  resetStorage();
+  resetReportLibraryForTests();
+  for (const root of roots) cleanupDataRoot(root);
+});
 const b64 = (buf: Buffer, mime = "text/plain") => `data:${mime};base64,${buf.toString("base64")}`;
 
 /** 生成一页、带真文字层的最小 PDF；xref 偏移动态计算，避免拿机器外的夹具。 */
@@ -46,6 +60,10 @@ test("TXT 入库后原文件、正文索引、代码标签与检索引用同时�
   assert.equal(rec.symbols.includes("300308"), true);
   assert.equal(rec.chars > 10, true);
   assert.equal(listReports(root).length, 1);
+  assert.equal(fs.existsSync(path.join(root, "knowledge", "reports", "manifest.json")), false, "不再写 manifest.json");
+  const db = testDb(root);
+  assert.equal((db.prepare("SELECT COUNT(*) AS n FROM reports").get() as { n: number }).n, 1);
+  assert.ok((db.prepare("SELECT COUNT(*) AS n FROM report_symbols WHERE report_id = ?").get(rec.id) as { n: number }).n >= 1);
   const stored = reportFile(root, rec.id);
   assert.ok(stored && fs.readFileSync(stored.path, "utf8").includes("收入增长"));
   const hit = reportContext(root, "中际旭创的收入");
@@ -93,7 +111,7 @@ test("研报引用必须来自本轮真实命中，且页码不能由模型编�
 
 test("检索片段优先覆盖不同查询词，不被封面单词重复或正文靠后误导", async (t) => {
   const root = tmp();
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => cleanupDataRoot(root));
   const rec = await addReport(root, {
     name: "会议纪要.md",
     content: b64(Buffer.from(`--- 第 1 页 ---\n${"收入 封面标题\n".repeat(1200)}\n--- 第 2 页 ---\n收入增长驱动因素：海外新产线交付带来新增需求。`)),
@@ -108,7 +126,7 @@ test("检索片段优先覆盖不同查询词，不被封面单词重复或正�
 
 test("片段覆盖跨扫描窗口的相邻关键词，保留 NFKC 原文与真实页码", async (t) => {
   const root = tmp();
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => cleanupDataRoot(root));
   await addReport(root, {
     name: "note.md",
     content: b64(Buffer.from(`--- 第 7 页 ---\n${"growth filler\n".repeat(400)}--- 第 8 页 ---\n${"填".repeat(1460)}ＲＥＶＥＮＵＥ\n\n\n\nｇｒｏｗｔｈ：ｏｆﬁｃｅ新业务贡献。${"尾".repeat(2000)}`)),
@@ -122,7 +140,7 @@ test("片段覆盖跨扫描窗口的相邻关键词，保留 NFKC 原文与真�
 
 test("同一引用片段不拼接相邻页，选定资料范围与无词命中兜底不变", async (t) => {
   const root = tmp();
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => cleanupDataRoot(root));
   const rec = await addReport(root, {
     name: "selected.md",
     content: b64(Buffer.from("--- 第 3 页 ---\nrevenue 本页资料。\n--- 第 4 页 ---\ngrowth 另一页的资料。")),
@@ -155,7 +173,7 @@ test("同一文件重复上传不复制；删除同时移除原文件与正文�
 
 test("候选先排名再提片段：排序、上限、页码及未入选资料的版本核验不变", async t => {
   const root = tmp();
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.after(() => cleanupDataRoot(root));
   const revisions: Record<string, string> = {};
   const records: ReportRecord[] = [];
   for (let i = 0; i < 25; i++) {
@@ -188,12 +206,23 @@ test("候选先排名再提片段：排序、上限、页码及未入选资料�
     e => e instanceof ReportLibraryError && e.code === "report_revision_mismatch");
 });
 
-test("损坏索引 fail-loud，绝不把它当空库覆盖；不支持的格式给出真实范围", async () => {
+test("损坏索引 fail-loud，绝不把它当空库覆盖；不再读写旧 manifest；不支持的格式给出真实范围", async () => {
   const root = tmp();
-  const manifest = path.join(root, "knowledge", "reports", "manifest.json");
+  const brokenDb = corruptDbFile(root, "这不是一个 SQLite 数据库\n");
+  assert.throws(() => listReports(root), (e: unknown) => e instanceof ReportLibraryError && e.code === "report_index_corrupt");
+  await assert.rejects(addReport(root, { name: "ok.md", content: b64(Buffer.from("x")) }),
+    (e: unknown) => e instanceof ReportLibraryError && e.code === "report_index_corrupt");
+  assert.equal(fs.readFileSync(brokenDb, "utf8"), "这不是一个 SQLite 数据库\n", "原库不被覆盖");
+
+  // 旧 manifest.json 不再读也不再写
+  const ignored = tmp();
+  const manifest = path.join(ignored, "knowledge", "reports", "manifest.json");
   fs.mkdirSync(path.dirname(manifest), { recursive: true });
   fs.writeFileSync(manifest, "{broken");
-  assert.throws(() => listReports(root), (e: unknown) => e instanceof ReportLibraryError && e.code === "report_index_corrupt");
+  assert.deepEqual(listReports(ignored), []);
+  await addReport(ignored, { name: "ok.md", content: b64(Buffer.from("正文")) });
+  assert.equal(listReports(ignored).length, 1);
+  assert.equal(fs.readFileSync(manifest, "utf8"), "{broken", "旧 manifest 不被改写");
   await assert.rejects(
     addReport(tmp(), { name: "old.doc", content: b64(Buffer.from("x")) }),
     (e: unknown) => e instanceof ReportLibraryError && e.code === "unsupported_report_type",
@@ -238,14 +267,12 @@ test("旧版索引会按新规则重建代码标签，精确召回也不会混�
   const root = tmp();
   const exact = await addReport(root, { name: "300308-公司报告.md", content: b64(Buffer.from("公司代码：300308，收入增长。")) });
   const macro = await addReport(root, { name: "行业统计.md", content: b64(Buffer.from("新增装机 300308 千瓦。")) });
-  const manifest = path.join(root, "knowledge", "reports", "manifest.json");
-  const old = JSON.parse(fs.readFileSync(manifest, "utf8"));
-  old.schema_version = 1;
-  old.reports.find((r: { id: string }) => r.id === macro.id).symbols = ["300308"];
-  fs.writeFileSync(manifest, JSON.stringify(old));
+  // 模拟旧索引:版本 1,report_symbols 里把 macro 错误标了 300308
+  execSql(root, "UPDATE meta SET value = '1' WHERE key = 'report_index_version'");
+  execSql(root, "INSERT OR REPLACE INTO report_symbols (report_id, symbol) VALUES (?, ?)", [macro.id, "300308"]);
   const records = listReports(root);
   assert.deepEqual(records.find((r) => r.id === macro.id)?.symbols, []);
-  assert.equal(JSON.parse(fs.readFileSync(manifest, "utf8")).schema_version, 3);
+  assert.equal((testDb(root).prepare("SELECT value FROM meta WHERE key = 'report_index_version'").get() as { value: string }).value, "3");
   const recalled = reportsForSymbol(root, "300308");
   assert.deepEqual(recalled?.hits.map((x) => x.id), [exact.id]);
 });
@@ -656,14 +683,11 @@ test("裸代码兜底只认合法号段；旧索引升级时重算代码；every
   // 模拟从 1.0.2 升级:schema_version 2 的索引里 43x 代码没识别出来
   const old = tmp();
   const rec = await addReport(old, { name: "北方公司430047跟踪.md", content: b64(Buffer.from("北方公司。", "utf8")) });
-  const manifest = path.join(fs.realpathSync(old), "knowledge", "reports", "manifest.json");
-  const idx = JSON.parse(fs.readFileSync(manifest, "utf8")) as { schema_version: number; reports: { id: string; symbols: string[] }[] };
-  idx.schema_version = 2;
-  idx.reports = idx.reports.map((r) => ({ ...r, symbols: [] }));
-  fs.writeFileSync(manifest, JSON.stringify(idx, null, 2) + "\n");
+  execSql(old, "UPDATE meta SET value = '2' WHERE key = 'report_index_version'");
+  execSql(old, "DELETE FROM report_symbols WHERE report_id = ?", [rec.id]);
   const after = listReports(old).find((r) => r.id === rec.id)!;
   assert.ok(after.symbols.includes("430047"), "读取旧索引时按当前规则重算出代码");
-  assert.equal((JSON.parse(fs.readFileSync(manifest, "utf8")) as { schema_version: number }).schema_version, 3, "并以当前版本落盘");
+  assert.equal((testDb(old).prepare("SELECT value FROM meta WHERE key = 'report_index_version'").get() as { value: string }).value, "3", "并以当前版本落库");
   assert.deepEqual(planOf(reportRecallPlan(old, "430047 怎么看", rules)), { reason: "symbol", reportIds: [rec.id] });
 });
 
@@ -720,11 +744,13 @@ test("页面列了文件名时只认文件名，不把没列出的同代码文�
   assert.deepEqual(new Set(stock!.reportIds), new Set([oldOne.id, newOne.id]), "没有文件名可认时代码兜底照常");
   const bad = tmp();
   await addReport(bad, { name: "x.md", content: b64(Buffer.from("x", "utf8")) });
-  const manifest = path.join(fs.realpathSync(bad), "knowledge", "reports", "manifest.json");
-  const idx = JSON.parse(fs.readFileSync(manifest, "utf8")) as { schema_version: number };
-  idx.schema_version = 2.5;
-  fs.writeFileSync(manifest, JSON.stringify(idx, null, 2) + "\n");
+  execSql(bad, "UPDATE meta SET value = '2.5' WHERE key = 'report_index_version'");
   assert.throws(() => listReports(bad), (e: unknown) => e instanceof ReportLibraryError && e.code === "report_index_corrupt");
+  // 结构坏的行(sha256 不是 64 位十六进制)也不能当空库覆盖
+  const badRow = tmp();
+  await addReport(badRow, { name: "y.md", content: b64(Buffer.from("y", "utf8")) });
+  execSql(badRow, "UPDATE reports SET sha256 = 'bad'");
+  assert.throws(() => listReports(badRow), (e: unknown) => e instanceof ReportLibraryError && e.code === "report_index_corrupt");
 });
 
 test("「所有」带目标时只作用于该目标，不是整个库（Codex r29 P1）", async () => {

@@ -9,7 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { test } from "node:test";
+import { after, test } from "node:test";
 
 import { CONSTITUTION_REL, stages, fetchEnv, makeConfig, type RunApiInfo, type RunConfig, type Stage } from "../src/config.ts";
 import { saveLedger, type FetchExecutor } from "../src/fetchrun.ts";
@@ -27,7 +27,10 @@ import { mergeEvidence } from "../src/merge.ts";
 import { addReport } from "../src/report_library.ts";
 import { LocalAgentError } from "../src/local_agent_runtime.ts";
 import { DirectStageAgent } from "../src/engines/direct_stage_agent.ts";
-import { chainFile, parseChain, verifyAudit } from "../src/audit_chain.ts";
+import { parseChain, verifyAudit } from "../src/audit_chain.ts";
+import { auditChainText, cleanupDataRoot, resetStorage } from "./helpers/storage.ts";
+
+after(() => resetStorage());
 import http from "node:http";
 import type { Socket } from "node:net";
 
@@ -436,7 +439,7 @@ test("防篡改登记:研究结束(成功、异常都算)各登记一条,登记�
     assert.equal((await runResearch(cfg, deps(runner, fakeFetch()))).status, "complete");
     assert.equal(runner.logs.filter((l) => l.type === "audit.sealed").length, 1);
     assert.ok(!runner.logs.some((l) => l.type === "audit.seal_failed"));
-    let chain = parseChain(fs.readFileSync(chainFile(cfg.dataRoot), "utf8"));
+    let chain = parseChain(auditChainText(cfg.dataRoot));
     assert.deepEqual(chain.entries.map((e) => [e.ref, e.action]), [["seal-ok", "seal"]]);
     const files = Object.keys(chain.entries[0]!.files ?? {});
     for (const f of ["manifest.json", "report.md", "evidence.json", "calculations.json", "conflicts.json", "stages/report.json"]) assert.ok(files.includes(f), `缺 ${f}`);
@@ -450,15 +453,15 @@ test("防篡改登记:研究结束(成功、异常都算)各登记一条,登记�
     const boomCfg = makeConfig({ symbol: "300308", market: "SZ", repoRoot: repo, runId: "seal-boom", python: "false" });
     const boom: FetchExecutor = () => { throw new Error("取数执行器炸了"); };
     await assert.rejects(runResearch(boomCfg, deps(new FakeRunner(goodAgent, boomCfg), boom)), /取数执行器炸了/);
-    chain = parseChain(fs.readFileSync(chainFile(cfg.dataRoot), "utf8"));
+    chain = parseChain(auditChainText(cfg.dataRoot));
     assert.deepEqual(chain.entries.map((e) => [e.ref, e.action, e.seq]), [["seal-ok", "seal", 1], ["seal-boom", "seal", 2]]);
     assert.equal(chain.problems.length, 0);
 
     // 目录名和 run id 不一致:核对按目录名找运行,登记了也对不上 ⇒ 不登记(核对会把它列成「没登记」)
     const odd = { ...makeConfig({ symbol: "300308", market: "SZ", repoRoot: repo, runId: "seal-odd", python: "false" }), runDir: path.join(cfg.dataRoot, "runs", "other-name") };
     await runResearch(odd, deps(new FakeRunner(goodAgent, odd), fakeFetch()));
-    assert.equal(parseChain(fs.readFileSync(chainFile(cfg.dataRoot), "utf8")).entries.length, 2);
-  } finally { fs.rmSync(repo, { recursive: true, force: true }); }
+    assert.equal(parseChain(auditChainText(cfg.dataRoot)).entries.length, 2);
+  } finally { cleanupDataRoot(path.join(repo, ".local")); fs.rmSync(repo, { recursive: true, force: true }); }
 });
 
 /** 经过模板解析的模型 API(不含 key);base URL 带租户路径,用来验证记账只留主机 */

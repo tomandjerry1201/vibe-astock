@@ -2,14 +2,17 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 
 import {
   checkWebhookUrl, dingtalkSign, feishuSign, inQuietHours, localClock, maskWebhookUrl, messageText, notifyAction, notifyOverview,
-  scrubSecrets, tick, uiBase, validateSchedule, type GateResult, type JobContext, type JobResult, type ScheduleDef,
+  resetNotifyForTests, scrubSecrets, tick, uiBase, validateSchedule, type GateResult, type JobContext, type JobResult, type ScheduleDef,
 } from "../src/notify.ts";
 import { ServiceError, type ServiceContext } from "../src/service.ts";
 import { UI_PORT } from "../src/brand.ts";
+import { cleanupDataRoot, corruptDbFile, execSql, execSqlUnchecked, replaceDbWithSymlink, resetStorage, testDb } from "./helpers/storage.ts";
+
+after(() => { resetStorage(); resetNotifyForTests(); });
 
 const FEISHU = "https://open.feishu.cn/open-apis/bot/v2/hook/0123abcd-4567-89ef-0123-456789abcdef";
 const WECOM = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=693a91f6-7xxx-4bc4-97a0-0ec2sifa5aaa";
@@ -18,7 +21,7 @@ const DING = "https://oapi.dingtalk.com/robot/send?access_token=abcdef0123456789
 function tmpCtx(): ServiceContext {
   return { repoRoot: process.cwd(), dataRoot: fs.mkdtempSync(path.join(os.tmpdir(), "vra-notify-")), python: "python3", node: process.execPath };
 }
-const clean = (ctx: ServiceContext) => fs.rmSync(ctx.dataRoot, { recursive: true, force: true });
+const clean = (ctx: ServiceContext) => { cleanupDataRoot(ctx.dataRoot); resetNotifyForTests(); };
 /** 北京时间 → Date(UTC+8,无夏令时) */
 const sh = (s: string) => new Date(`${s}:00+08:00`);
 
@@ -214,7 +217,10 @@ test("设置文件仅当前用户可读;接口只回显打码地址,不回显签
     const text = JSON.stringify(ov);
     assert.doesNotMatch(text, /0123abcd-4567|SECsupersecret/);
     assert.equal(ov.settings.webhooks[0]!.signed, true);
-    if (process.platform !== "win32") assert.equal(fs.statSync(path.join(ctx.dataRoot, "notify", "settings.json")).mode & 0o777, 0o600);
+    if (process.platform !== "win32") assert.equal(fs.statSync(path.join(ctx.dataRoot, "data.sqlite3")).mode & 0o777, 0o600);
+    const saved = testDb(ctx.dataRoot).prepare("SELECT settings FROM notify_settings WHERE id = 1").get() as { settings: string };
+    assert.match(saved.settings, /"kind":"feishu"/);
+    assert.equal(fs.existsSync(path.join(ctx.dataRoot, "notify")), false, "不再落旧 notify/*.json 文件");
     await assert.rejects(notifyAction(ctx, "webhooks/add", { kind: "feishu", url: "https://example.com/hook" }, { def: h.def }), (e: unknown) => e instanceof ServiceError && e.code === "bad_request");
     await assert.rejects(notifyAction(ctx, "webhooks/add", { kind: "feishu", url: FEISHU }, { def: h.def }), /已经加过/);
     await assert.rejects(notifyAction(ctx, "settings", { quiet: { from: "7:00" } }, { def: h.def }), /HH:MM/);
@@ -320,33 +326,38 @@ test("企业微信不收签名密钥;记着「运行中」却没在跑的任务�
     await notifyAction(ctx, "webhooks/add", { kind: "wecom", url: WECOM, secret: "" }, { def: h.def });
     assert.equal(notifyOverview(ctx, { def: h.def }).settings.webhooks[0]!.signed, false);
     // 老版本存下的企业微信密钥:页面也不能显示成「已签名」
-    const sp = path.join(ctx.dataRoot, "notify", "settings.json");
-    const saved = JSON.parse(fs.readFileSync(sp, "utf8")) as { webhooks: Record<string, unknown>[] };
+    const db = testDb(ctx.dataRoot);
+    const row = db.prepare("SELECT settings FROM notify_settings WHERE id = 1").get() as { settings: string };
+    const saved = JSON.parse(row.settings) as { webhooks: Record<string, unknown>[] };
     saved.webhooks[0]!.secret = "SEColdsecret0001";
-    fs.writeFileSync(sp, JSON.stringify(saved));
+    execSql(ctx.dataRoot, "UPDATE notify_settings SET settings = ? WHERE id = 1", [JSON.stringify(saved)]);
     assert.equal(notifyOverview(ctx, { def: h.def }).settings.webhooks[0]!.signed, false);
-    fs.writeFileSync(path.join(ctx.dataRoot, "notify", "state.json"), JSON.stringify({ version: 1, jobs: { digest: { status: "running", note: "正在运行" } }, sent: {}, pushed: {} }));
+    execSql(ctx.dataRoot, "INSERT INTO notify_state (key, value, updated_at) VALUES ('state', ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      [JSON.stringify({ version: 1, jobs: { digest: { status: "running", note: "正在运行" } }, sent: {}, pushed: {} }), new Date().toISOString()]);
     const j = jobState(ctx, h);
     assert.deepEqual([j.status, j.running], ["failed", false]);
     assert.match(j.note, /没有正常结束/);
   } finally { clean(ctx); }
 });
 
-test("一拍里排了几个任务:每个任务开始前刷新调度锁,慢任务不会让锁被当成死锁", async () => {
+test("一拍里排了几个任务:每个任务开始前刷新调度租约,慢任务不会让租约被当成死锁", async () => {
   const ctx = tmpCtx();
   try {
-    const lockFile = path.join(ctx.dataRoot, "notify", "tick.lock");
     const seen: number[] = [];
-    const old = new Date(Date.now() - 3600_000);
+    const old = new Date(Date.now() - 3600_000).toISOString();
     const job = (id: string, fn: () => void) => ({ id, label: id, description: "", at: "15:40", defaultEnabled: true, run: async () => { fn(); return { messages: [] }; } });
     const def: ScheduleDef = { timeZone: "Asia/Shanghai", gateNote: "", gate: async () => ({ status: "open" }), jobs: [
-      job("slow", () => fs.utimesSync(lockFile, old, old)),   // 模拟跑了很久:锁的修改时间停在一小时前
-      job("next", () => seen.push(fs.statSync(lockFile).mtimeMs)),
+      // 模拟跑了很久:租约到期时间被停在一小时前
+      job("slow", () => execSql(ctx.dataRoot, "UPDATE leases SET expires_at = ? WHERE name = 'notify_tick'", [old])),
+      job("next", () => {
+        const row = testDb(ctx.dataRoot).prepare("SELECT expires_at FROM leases WHERE name = 'notify_tick'").get() as { expires_at: string } | undefined;
+        seen.push(Date.parse(row?.expires_at ?? ""));
+      }),
     ] };
     await tick(ctx, { now: sh("2026-10-08T15:40"), def });
     assert.equal(seen.length, 1);
-    assert.ok(Date.now() - seen[0]! < 60_000, "第二个任务开始前锁被刷新过");
-    assert.ok(!fs.existsSync(lockFile), "一拍结束锁被释放");
+    assert.ok(seen[0]! > Date.now() + 60_000, "第二个任务开始前租约到期时间被刷新过");
+    assert.equal(testDb(ctx.dataRoot).prepare("SELECT owner FROM leases WHERE name = 'notify_tick'").get(), undefined, "一拍结束租约被释放");
   } finally { clean(ctx); }
 });
 
@@ -396,69 +407,67 @@ test("收件箱:标已读、清空、最多留 300 条", async () => {
   } finally { clean(ctx); }
 });
 
-test("两个后台进程共用一个数据目录时,只有一个在调度", async () => {
+test("两个后台进程共用一个数据目录时,只有一个在调度;过期租约可回收", async () => {
   const ctx = tmpCtx();
   try {
     const h = harness();
-    fs.mkdirSync(path.join(ctx.dataRoot, "notify"), { recursive: true });
-    fs.writeFileSync(path.join(ctx.dataRoot, "notify", "tick.lock"), "999:other");
-    const r = await tick(ctx, { now: sh("2026-10-08T15:40"), def: h.def });
+    const now = sh("2026-10-08T15:40");
+    execSql(ctx.dataRoot, "INSERT INTO leases (name, owner, expires_at) VALUES (?, ?, ?)", ["notify_tick", "999:other", new Date(now.getTime() + 3_600_000).toISOString()]);
+    const r = await tick(ctx, { now, def: h.def });
     assert.match(r.skipped ?? "", /另一个后台进程/);
     assert.equal(h.runs.length, 0);
+    const kept = testDb(ctx.dataRoot).prepare("SELECT owner FROM leases WHERE name = 'notify_tick'").get() as { owner: string };
+    assert.equal(kept.owner, "999:other", "活的别人的租约不能动");
+
+    // 过期租约(超过一个任务超时 + 门判定超时)可以回收并正常调度,结束即释放
+    execSql(ctx.dataRoot, "UPDATE leases SET expires_at = ? WHERE name = 'notify_tick'", [new Date(now.getTime() - 1).toISOString()]);
+    const r2 = await tick(ctx, { now, def: h.def });
+    assert.deepEqual(r2.ran.map((x) => x.status), ["ok"]);
+    assert.equal(testDb(ctx.dataRoot).prepare("SELECT owner FROM leases WHERE name = 'notify_tick'").get(), undefined);
   } finally { clean(ctx); }
 });
 
-test("🔴 notify 目录或文件是符号链接 → 读写一律拒绝,数据目录外的文件一个字节不变(审计 A2)", async () => {
+test("🔴 通知数据库是符号链接 → 读写一律拒绝,数据目录外的文件一个字节不变", async () => {
   const ctx = tmpCtx();
   const outside = fs.mkdtempSync(path.join(os.tmpdir(), "vra-notify-out-"));
   try {
-    const victim = path.join(outside, "settings.json");
+    const victim = path.join(outside, "data.sqlite3");
     fs.writeFileSync(victim, "外部文件\n");
-    fs.symlinkSync(outside, path.join(ctx.dataRoot, "notify"), "dir");
+    replaceDbWithSymlink(ctx.dataRoot, victim);
     await assert.rejects(notifyAction(ctx, "settings", { system: true }, { def: null }), (e: unknown) => e instanceof ServiceError && e.code === "notify_path_symlink");
     assert.throws(() => notifyOverview(ctx, { def: null }), (e: unknown) => e instanceof ServiceError && e.code === "notify_path_symlink");
     assert.equal(fs.readFileSync(victim, "utf8"), "外部文件\n");
-    assert.deepEqual(fs.readdirSync(outside), ["settings.json"], "外部目录里不能多出临时文件");
-
-    fs.unlinkSync(path.join(ctx.dataRoot, "notify"));
-    fs.mkdirSync(path.join(ctx.dataRoot, "notify"));
-    fs.symlinkSync(victim, path.join(ctx.dataRoot, "notify", "inbox.json"));
-    await assert.rejects(notifyAction(ctx, "inbox/read", { all: true }, { def: null }), (e: unknown) => e instanceof ServiceError && e.code === "notify_path_symlink");
-    assert.equal(fs.readFileSync(victim, "utf8"), "外部文件\n");
+    assert.deepEqual(fs.readdirSync(outside), ["data.sqlite3"], "外部目录里不能多出临时文件");
   } finally { clean(ctx); fs.rmSync(outside, { recursive: true, force: true }); }
 });
 
-test("🔴 设置 / 收件箱文件坏了 → 明确报错,写操作不能拿默认值把原文件覆盖掉(审计 A4)", async () => {
+test("🔴 设置 / 收件箱记录坏了 → 明确报错,写操作不能拿默认值把原数据覆盖掉(审计 A4)", async () => {
   const ctx = tmpCtx();
   try {
-    const dir = path.join(ctx.dataRoot, "notify");
-    fs.mkdirSync(dir);
-    const settings = path.join(dir, "settings.json");
+    testDb(ctx.dataRoot);
     const broken = '{"version":1,"webhooks":[{"id":"a","kind":"feishu","url":"' + FEISHU + '"';   // 截断
-    fs.writeFileSync(settings, broken);
+    execSqlUnchecked(ctx.dataRoot, "INSERT INTO notify_settings (id, settings, updated_at) VALUES (1, ?, ?)", [broken, new Date().toISOString()]);
     assert.throws(() => notifyOverview(ctx, { def: null }), (e: unknown) => e instanceof ServiceError && e.code === "notify_file_corrupt");
     await assert.rejects(notifyAction(ctx, "settings", { system: true }, { def: null }), (e: unknown) => e instanceof ServiceError && e.code === "notify_file_corrupt");
-    assert.equal(fs.readFileSync(settings, "utf8"), broken, "原文件被覆盖了");
-    fs.writeFileSync(settings, "[1,2]");
+    assert.equal((testDb(ctx.dataRoot).prepare("SELECT settings FROM notify_settings WHERE id = 1").get() as { settings: string }).settings, broken, "原记录不能被覆盖");
+    execSql(ctx.dataRoot, "UPDATE notify_settings SET settings = ? WHERE id = 1", ["[1,2]"]);
     assert.throws(() => notifyOverview(ctx, { def: null }), (e: unknown) => e instanceof ServiceError && e.code === "notify_file_corrupt", "结构不对也不能当默认值");
-    fs.rmSync(settings);
+    execSql(ctx.dataRoot, "DELETE FROM notify_settings");
 
-    const inboxFile = path.join(dir, "inbox.json");
-    fs.writeFileSync(inboxFile, '{"version":1,"items":[{"id":"x"');
+    execSqlUnchecked(ctx.dataRoot, "INSERT INTO inbox_messages (id, at, job, job_label, title, lines, link, kind, read) VALUES ('x', '2026-01-01T00:00:00.000Z', '', '', 't', ?, NULL, 'message', 0)", ['{"version":1,"items":[{"id":"x"']);
     await assert.rejects(notifyAction(ctx, "inbox/read", { all: true }, { def: null }), (e: unknown) => e instanceof ServiceError && e.code === "notify_file_corrupt");
-    assert.equal(fs.readFileSync(inboxFile, "utf8"), '{"version":1,"items":[{"id":"x"');
-    fs.rmSync(inboxFile);
-    assert.equal(inbox(ctx).total, 0, "文件不存在才是空收件箱");
+    assert.equal((testDb(ctx.dataRoot).prepare("SELECT lines FROM inbox_messages WHERE id = 'x'").get() as { lines: string }).lines, '{"version":1,"items":[{"id":"x"');
+    execSql(ctx.dataRoot, "DELETE FROM inbox_messages");
+    assert.equal(inbox(ctx).total, 0, "没有记录才是空收件箱");
   } finally { clean(ctx); }
 });
 
-test("🔴 JSON 能解析、里面某一条坏了:同样报损坏,改开关 / 全部标已读都不能把那条从磁盘上删掉(审计第二轮 A4)", async () => {
+test("🔴 记录能解析、里面某一条坏了:同样报损坏,改开关 / 全部标已读都不能把那条从库里删掉(审计第二轮 A4)", async () => {
   const ctx = tmpCtx();
   try {
-    const dir = path.join(ctx.dataRoot, "notify");
-    fs.mkdirSync(dir);
-    const settings = path.join(dir, "settings.json");
     const isCorrupt = (e: unknown) => e instanceof ServiceError && e.code === "notify_file_corrupt";
+    testDb(ctx.dataRoot);
+    const db = testDb(ctx.dataRoot);
     for (const body of [
       { version: 1, webhooks: [{ id: "a", kind: "feishu?", url: FEISHU }] },          // kind 坏了,地址还在
       { version: 1, webhooks: [{ id: "a", kind: "feishu" }] },                         // 缺地址
@@ -466,21 +475,30 @@ test("🔴 JSON 能解析、里面某一条坏了:同样报损坏,改开关 / �
       { version: 1, webhooks: "oops" },
     ]) {
       const text = JSON.stringify(body);
-      fs.writeFileSync(settings, text);
+      execSql(ctx.dataRoot, "INSERT INTO notify_settings (id, settings, updated_at) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET settings = excluded.settings", [text, new Date().toISOString()]);
       assert.throws(() => notifyOverview(ctx, { def: null }), isCorrupt, text);
       await assert.rejects(notifyAction(ctx, "settings", { system: true }, { def: null }), isCorrupt, text);
-      assert.equal(fs.readFileSync(settings, "utf8"), text, "原字节保留");
+      assert.equal((db.prepare("SELECT settings FROM notify_settings WHERE id = 1").get() as { settings: string }).settings, text, "原记录保留");
     }
-    fs.writeFileSync(settings, "null");
-    await assert.rejects(notifyAction(ctx, "settings", { system: true }, { def: null }), isCorrupt, "内容是 null 不等于没有文件");
-    assert.equal(fs.readFileSync(settings, "utf8"), "null");
-    fs.rmSync(settings);
+    execSql(ctx.dataRoot, "UPDATE notify_settings SET settings = 'null' WHERE id = 1");
+    await assert.rejects(notifyAction(ctx, "settings", { system: true }, { def: null }), isCorrupt, "内容是 null 不等于没有记录");
+    assert.equal((db.prepare("SELECT settings FROM notify_settings WHERE id = 1").get() as { settings: string }).settings, "null");
+    execSql(ctx.dataRoot, "DELETE FROM notify_settings");
 
-    const inboxFile = path.join(dir, "inbox.json");
-    const text = JSON.stringify({ version: 1, items: [{ id: "x", title: "日报", lines: "正文还在", read: false }] });
-    fs.writeFileSync(inboxFile, text);
+    const text = JSON.stringify("正文还在");
+    execSql(ctx.dataRoot, "INSERT INTO inbox_messages (id, at, job, job_label, title, lines, link, kind, read) VALUES ('x', '2026-01-01T00:00:00.000Z', '', '', '日报', ?, NULL, 'message', 0)", [text]);
     await assert.rejects(notifyAction(ctx, "inbox/read", { all: true }, { def: null }), isCorrupt);
-    assert.equal(fs.readFileSync(inboxFile, "utf8"), text);
+    assert.equal((db.prepare("SELECT lines FROM inbox_messages WHERE id = 'x'").get() as { lines: string }).lines, text);
+  } finally { clean(ctx); }
+});
+
+test("🔴 主库文件损坏 → 通知读写报错且不覆盖原库", async () => {
+  const ctx = tmpCtx();
+  try {
+    const dbPath = corruptDbFile(ctx.dataRoot, "这不是一个 SQLite 数据库\n");
+    assert.throws(() => notifyOverview(ctx, { def: null }), (e: unknown) => e instanceof ServiceError && e.code === "notify_file_corrupt");
+    await assert.rejects(notifyAction(ctx, "settings", { system: true }, { def: null }), (e: unknown) => e instanceof ServiceError && e.code === "notify_file_corrupt");
+    assert.equal(fs.readFileSync(dbPath, "utf8"), "这不是一个 SQLite 数据库\n");
   } finally { clean(ctx); }
 });
 

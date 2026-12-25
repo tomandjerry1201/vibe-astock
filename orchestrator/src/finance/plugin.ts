@@ -24,6 +24,7 @@ import { CHOKE_FILE_REL, loadChokeTable, scanChokepoints, writeChokeFile } from 
 import { buildGateRewritePrompt, buildStagePrompt } from "./stages.ts";
 import { INDUSTRY_FILE_REL, applyIndustryGate, detectIndustryTags, loadIndustryTags, writeIndustryFile } from "./industry.ts";
 import { appendThermoLedger, applyThermometerHistory, readThermoLedger, thermoDir, thermoLedgerOverview, thermoLedgerPath } from "./thermo_history.ts";
+import { historyStoreHealth } from "./history_store.ts";
 import { PRODUCT_NAME } from "../brand.ts";
 
 /** 阶段顺序:摸清公司 → 财务 → 一致预期 → 估值 → 风险 → 成文 */
@@ -222,12 +223,17 @@ export const FINANCE_PLUGIN: Plugin = {
   doctorChecks: ({ dataRoot }) => {
     const rows = thermoLedgerOverview({ dataRoot });
     const bad = rows.filter((r) => r.unreadable || r.dropped > 0);
+    const history = historyStoreHealth(dataRoot);
     return [{
       id: "thermo_history", title: "温度计历史序列", status: bad.length ? "warn" : "ok",
       detail: rows.length
         ? rows.map((r) => `${r.endpoint}:${r.observations} 条 ${r.first ?? "-"}→${r.last ?? "-"}${r.unreadable ? " 🔴不可读" : ""}${r.dropped ? ` ⚠️无效 ${r.dropped}` : ""}`).join(";")
         : `${thermoDir({ dataRoot })} 尚无序列(首次完整运行归档后生成;或 node orchestrator/src/finance/thermo_history.ts backfill)`,
       fix: bad.length ? "不可读的文件会在下次归档时移到 .corrupt 旁路重建;无效条目已被忽略——若是手工编辑过序列文件,按 schema 修回或删掉该条" : undefined,
+    }, {
+      id: "history_store", title: "历史数据仓库", status: history.status,
+      detail: history.detail,
+      fix: history.fix,
     }];
   },
   beforeFetch: (ctx) => {

@@ -78,13 +78,13 @@ export function VaImportPreviewView({ p, hide = false }: { p: VaImportPreview; h
   );
 }
 
-/** 导入结果:写进去了什么、备份在哪、哪些没写成 */
+/** 导入结果:写进去了什么、备份标识是什么、哪些没写成 */
 export function VaImportResultView({ r, hide = false }: { r: VaImportResult; hide?: boolean }) {
   const text = writtenText(r.written);
   return (
     <div role="status" className="mt-3 rounded-lg border border-border/60 bg-muted/10 p-3 text-xs">
       <p className="font-semibold">{text ? `导入了:${text}。` : "这次没有写进任何东西。"}</p>
-      {r.backup && <p className="mt-1 text-muted-foreground">导入前的原样文件备份在数据目录下的 <span className="font-mono">{r.backup}</span>,里面的说明写了怎么恢复。</p>}
+      {r.backup && <p className="mt-1 text-muted-foreground">导入前的数据已在本机数据库留备份（备份标识：<span className="font-mono">{r.backup}</span>），需要回退时可按该备份标识从数据库导出恢复。</p>}
       <Folded items={r.failed.map((f) => `${f.what}:${f.why}`)} title="这些没写成(再导一次会补上,已写的不会重复):" tone="text-destructive" hide={hide} />
     </div>
   );
@@ -142,7 +142,7 @@ export function VaImportCard() {
             className="inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1 text-xs font-semibold text-primary-foreground hover:opacity-90 disabled:opacity-50">
             {busy === "import" && <LoaderCircle className="h-3 w-3 animate-spin" />}导入这 {preview.total} 项
           </button>
-          <span className="text-xs text-muted-foreground">先备份涉及的台账文件再写。</span>
+          <span className="text-xs text-muted-foreground">写入前先在本机数据库留备份。</span>
         </div>
       ) : <p role="status" className="mt-3 text-xs text-muted-foreground">没有要导入的：能导的以前都导过了，或者都在上面列的跳过原因里。</p>)}
       {result && <VaImportResultView r={result} hide={hide} />}

@@ -20,7 +20,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-import { atomicWrite, nowIso, readJsonIfExists } from "./fsutil.ts";
+import { openDb } from "./db.ts";
+import { nowIso } from "./fsutil.ts";
 
 /** 快照结构版本。**改了信封形状就 +1** —— 旧快照会被当成过期,重新取一次 */
 export const SNAPSHOT_SCHEMA = 1;
@@ -52,7 +53,44 @@ export interface Snapshot<T = unknown> {
   payload: T;
 }
 
+/** 进程内 TTL 缓存。键 = 规范化(realpath)数据根 + \0 + 快照键 —— 等价路径共用、不同数据根隔离。 */
 const mem = new Map<string, { at: number; snap: Snapshot }>();
+
+/** 数据根规范化:存在则取 realpath(等价路径共用同一份内存缓存)。 */
+function rootKey(dataRoot: string): string {
+  const resolved = path.resolve(dataRoot);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function memKeyOf(dataRoot: string, key: string): string {
+  return `${rootKey(dataRoot)}\u0000${key}`;
+}
+
+function dbPathOf(dataRoot: string): string {
+  return path.join(path.resolve(dataRoot), "data.sqlite3");
+}
+
+/** 主库或其伴随文件是符号链接 → 不读快照(库本身由 openDb 拒绝,这里保护内存命中路径)。 */
+function dbIsSymlink(dataRoot: string): boolean {
+  const dbPath = dbPathOf(dataRoot);
+  for (const p of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`, `${dbPath}-journal`]) {
+    try {
+      if (fs.lstatSync(p).isSymbolicLink()) return true;
+    } catch {
+      /* 不存在 */
+    }
+  }
+  return false;
+}
+
+function warnDb(where: string, error: unknown): void {
+  const msg = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+  console.warn(`[snapshot] ${where}快照数据库失败,按无快照处理(原库未改动):${msg}`);
+}
 
 /**
  * 递归规范化:对象按键名排序,数组保序(数组的顺序是语义的一部分)。
@@ -79,24 +117,42 @@ export function snapshotKey(endpoint: string, symbol: string, args?: Record<stri
   return `${endpoint.replace(/[^\w.-]/g, "_").slice(0, 40)}-${h}`;
 }
 
-function fileOf(dataRoot: string, key: string): string {
+/**
+ * 校验快照键不会拼出目录穿越(与旧文件布局同一判据:拼成 `<key>.json` 后必须仍落在快照目录下)。
+ * key 由 snapshotKey 生成;这里是第二道:别人换个方式造 key 也拼不出穿越。
+ */
+function assertKey(dataRoot: string, key: string): void {
   const dir = path.resolve(dataRoot, "snapshots");
   const abs = path.resolve(dir, `${key}.json`);
-  // key 由 snapshotKey 生成(只含 \w.- 与短哈希);这里是第二道:别人换个方式造 key 也拼不出穿越
   if (path.dirname(abs) !== dir) throw new Error(`非法快照键:${JSON.stringify(key)}`);
-  return abs;
 }
 
-/**
- * 快照目录和快照文件都不能是符号链接(第四轮审计 A3):`snapshots/` 被换成链接时,
- * 正常取数会跟着链接把文件写到数据目录外面,读也会读到外面的文件。数据目录本身由用户指定,不在此列。
- * Windows 的目录联接(junction)在 lstat 里同样算符号链接。
- */
-function linkFree(file: string): boolean {
-  for (const p of [path.dirname(file), file]) {
-    try { if (fs.lstatSync(p).isSymbolicLink()) return false; } catch { /* 还不存在:写的时候会新建成普通目录 / 文件 */ }
+type SnapshotRow = Record<string, unknown>;
+
+/** 行 → Snapshot。结构版本不匹配或内容不合法一律当没有(调用方重新取)。 */
+function parseSnapshot<T>(row: SnapshotRow): Snapshot<T> | null {
+  if (Number(row.schema_version) !== SNAPSHOT_SCHEMA) return null;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(String(row.payload ?? ""));
+  } catch {
+    return null;
   }
-  return true;
+  // ⚠️ 读的是产品自己写的数据,但仍要查形状:用户可能手改过,也可能是上一个版本写的
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const s = raw as Record<string, unknown>;
+  if (s.schema !== SNAPSHOT_SCHEMA || typeof s.fetched_at !== "string") return null;
+  return s as unknown as Snapshot<T>;
+}
+
+function dbOrNull(dataRoot: string, where: string) {
+  if (!fs.existsSync(dbPathOf(dataRoot))) return null;
+  try {
+    return openDb(dataRoot);
+  } catch (e) {
+    warnDb(where, e);
+    return null;
+  }
 }
 
 /**
@@ -113,17 +169,28 @@ export function snapshotUsable(snap: Snapshot | null, c: Consistency, endpointMa
   return age <= Math.min(...limits);
 }
 
-/** 读快照。没有 / 结构版本对不上 → null(调用方去真取) */
+/** 读快照。没有 / 结构版本对不上 / 内容损坏 → null(调用方去真取) */
 export function readSnapshot<T = unknown>(dataRoot: string, key: string): Snapshot<T> | null {
-  const file = fileOf(dataRoot, key);
-  if (!linkFree(file)) return null;
-  const hit = mem.get(file);
+  assertKey(dataRoot, key);
+  if (dbIsSymlink(dataRoot)) return null;
+  const mk = memKeyOf(dataRoot, key);
+  const hit = mem.get(mk);
   if (hit && Date.now() - hit.at < MEM_TTL_MS) return hit.snap as Snapshot<T>;
-  const raw = readJsonIfExists<Snapshot<T>>(file);
-  // ⚠️ 读的是产品自己写的文件,但仍要查形状:用户可能手改过,也可能是上一个版本写的
-  if (!raw || typeof raw !== "object" || raw.schema !== SNAPSHOT_SCHEMA || typeof raw.fetched_at !== "string") return null;
-  mem.set(file, { at: Date.now(), snap: raw as Snapshot });
-  return raw;
+  const db = dbOrNull(dataRoot, "读取");
+  if (!db) return null;
+  try {
+    const row = db
+      .prepare("SELECT key, endpoint, symbol, fetched_at, schema_version, payload FROM snapshots WHERE key = ?")
+      .get(key) as SnapshotRow | undefined;
+    if (!row) return null;
+    const snap = parseSnapshot<T>(row);
+    if (!snap) return null;
+    mem.set(mk, { at: Date.now(), snap: snap as Snapshot });
+    return snap;
+  } catch (e) {
+    warnDb("读取", e);
+    return null;
+  }
 }
 
 /**
@@ -138,6 +205,7 @@ export function writeSnapshot<T>(
   valid: (p: T) => boolean,
 ): Snapshot<T> | null {
   if (!valid(payload)) return null;
+  assertKey(dataRoot, key);
   const snap: Snapshot<T> = {
     schema: SNAPSHOT_SCHEMA,
     key,
@@ -146,27 +214,54 @@ export function writeSnapshot<T>(
     fetched_at: nowIso(),
     payload,
   };
-  const file = fileOf(dataRoot, key);
-  if (!linkFree(file)) return null;   // 不写:本次结果照常返回,只是不留快照
-  atomicWrite(file, `${JSON.stringify(snap, null, 2)}\n`);
-  mem.set(file, { at: Date.now(), snap: snap as Snapshot });
+  const payloadText = JSON.stringify(snap);
+  let db: ReturnType<typeof openDb>;
+  try {
+    db = openDb(dataRoot);
+  } catch (e) {
+    // 不写:本次结果照常返回,只是不留快照;符号链接/损坏的库不被覆盖
+    warnDb("写入", e);
+    return null;
+  }
+  try {
+    db.prepare(
+      "INSERT INTO snapshots (key, endpoint, symbol, fetched_at, schema_version, payload) VALUES (?, ?, ?, ?, ?, ?) " +
+        "ON CONFLICT(key) DO UPDATE SET endpoint = excluded.endpoint, symbol = excluded.symbol, " +
+        "fetched_at = excluded.fetched_at, schema_version = excluded.schema_version, payload = excluded.payload",
+    ).run(key, meta.endpoint, meta.symbol, snap.fetched_at, SNAPSHOT_SCHEMA, payloadText);
+  } catch (e) {
+    warnDb("写入", e);
+    return null;
+  }
+  mem.set(memKeyOf(dataRoot, key), { at: Date.now(), snap: snap as Snapshot });
   return snap;
 }
 
 /** 列出现有快照(诊断 / 让界面显示"这一页的数据是什么时候的") */
 export function listSnapshots(dataRoot: string): { key: string; endpoint: string; symbol: string; fetched_at: string }[] {
-  const dir = path.resolve(dataRoot, "snapshots");
-  if (!fs.existsSync(dir) || !linkFree(path.join(dir, "x"))) return [];
-  const out: { key: string; endpoint: string; symbol: string; fetched_at: string }[] = [];
-  for (const f of fs.readdirSync(dir)) {
-    if (!f.endsWith(".json") || !linkFree(path.join(dir, f))) continue;
-    const s = readJsonIfExists<Snapshot>(path.join(dir, f));
-    if (s && s.schema === SNAPSHOT_SCHEMA) out.push({ key: s.key, endpoint: s.endpoint, symbol: s.symbol, fetched_at: s.fetched_at });
+  if (dbIsSymlink(dataRoot)) return [];
+  const db = dbOrNull(dataRoot, "列出");
+  if (!db) return [];
+  try {
+    const rows = db
+      .prepare(
+        "SELECT key, endpoint, symbol, fetched_at FROM snapshots WHERE schema_version = ? AND json_valid(payload) " +
+          "ORDER BY fetched_at DESC, key ASC",
+      )
+      .all(SNAPSHOT_SCHEMA) as SnapshotRow[];
+    return rows.map((row) => ({
+      key: String(row.key),
+      endpoint: String(row.endpoint),
+      symbol: String(row.symbol),
+      fetched_at: String(row.fetched_at),
+    }));
+  } catch (e) {
+    warnDb("列出", e);
+    return [];
   }
-  return out.sort((a, b) => (a.fetched_at < b.fetched_at ? 1 : -1));
 }
 
-/** 测试用:清空内存层(磁盘层不动) */
+/** 测试用:清空内存层(磁盘层/数据库不动) */
 export function resetSnapshotMemory(): void {
   mem.clear();
 }

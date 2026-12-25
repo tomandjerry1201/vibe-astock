@@ -23,6 +23,8 @@ export interface Trade {
   id: string; symbol: string; name: string; account: string; type: string; date: string;
   shares: number | null; price: number | null; fee: number | null; amount: number | null; ratio: number | null;
   note: string; migrated_from: string; created_at: string;
+  /** 交割单导入的可选来源字段(旧记录没有) */
+  broker?: string; source_ref?: string; fee_detail?: string;
 }
 export interface TradeIssue { id: string; symbol: string; date: string; type: string; why: string }
 export interface Lot { trade_id: string; date: string; shares: number; unit_cost: number }

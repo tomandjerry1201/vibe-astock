@@ -12,6 +12,8 @@
  */
 import { localClock } from "../../notify.ts";
 import { fetchEndpoint, ServiceError, type ServiceContext } from "../../service.ts";
+import { historyCoverage, historyTradingWindow } from "../history_store.ts";
+import { readHistoryDaily, type HistoryDailyResult } from "../history_derived.ts";
 import { klineBars } from "../abnormal.ts";
 import { SCHEDULE_TZ, failedNote, pool } from "../schedule.ts";
 
@@ -193,12 +195,60 @@ export function consistencyFor(d: string, oldest: string, fresh: boolean) {
 
 export const noteOf = (e: unknown) => e instanceof ServiceError && e.code === "no_snapshot" ? "超过东财保留期,当时也没缓存" : e instanceof Error ? e.message.slice(0, 60) : "没取到";
 
+const HISTORY_DAY_NOTE = "archive-derived，历史回补(本地历史库)";
+const HISTORY_FALLBACK_NOTE = "实时取数没取到，回退本地历史库(archive-derived)";
+const HISTORY_UNCOVERED_HINT = "本地历史库未覆盖该日";
+
+const lacksOf = (values: Values): string[] => READINGS.filter((x) => values[x.key] === null).map((x) => x.label);
+
+/** 历史派生库里的 daily_readings 行 → DayRow(与实时信封同一口径;缺项为 null,不填 0) */
+function dayRowFromHistory(d: string, h: HistoryDailyResult, fallback: boolean): DayRow {
+  const env = h.envelope;
+  const values = valuesOf(env);
+  const lacks = lacksOf(values);
+  const envNote = typeof env?.extra?.note === "string" ? env.extra.note.trim() : "";
+  const note = [
+    fallback ? HISTORY_FALLBACK_NOTE : HISTORY_DAY_NOTE,
+    envNote,
+    lacks.length ? `缺 ${lacks.join("、")}` : "",
+  ].filter(Boolean).join("; ");
+  const status: DayRow["status"] = lacks.length === READINGS.length
+    ? "missing"
+    : lacks.length || env?.status === "partial" ? "partial" : "ok";
+  return {
+    date: d,
+    values,
+    status,
+    settled: true,
+    note,
+    cached: true,
+    fetched_at: typeof env?.fetched_at === "string" ? env.fetched_at : null,
+  };
+}
+
+/** 历史派生库存在但该日未收录时,给缺口说明补一句;库本身不可用时不改原有说明 */
+function historyUncoveredHint(h: HistoryDailyResult): string {
+  return !h.available && typeof h.reason === "string" && h.reason.startsWith("历史派生库未覆盖")
+    ? HISTORY_UNCOVERED_HINT
+    : "";
+}
+
 /**
  * 那天和它之前 days−1 个交易日(升序)。交易日 = 上证A股指数日 K 里早于那天的日子 + 那天本身
  * (那天是不是交易日由各端点判,不是就取不到并说明)。日 K 取不到时只有那天,gap 说明。
+ * 历史库可用且 date 在其覆盖区间内时,交易日历优先用本地历史库(不再依赖 sh000002 日 K 的最近窗口);
+ * 历史库不可用或 date 不在覆盖范围时保持原路径不变。
  */
 export async function tradeWindow(ctx: ServiceContext, date: string, days: number, signal: AbortSignal): Promise<{ window: string[]; gap: string | null }> {
   if (days <= 1) return { window: [date], gap: null };
+  const cov = historyCoverage(ctx.dataRoot);
+  if (cov.available && cov.min_date && cov.max_date && date >= cov.min_date && date <= cov.max_date) {
+    const hw = historyTradingWindow(ctx.dataRoot, date, days);
+    if (hw.available && hw.window.length) {
+      const before = hw.window.filter((d) => d < date).slice(-(days - 1));
+      return { window: [...before, date], gap: before.length ? null : "历史交易日历没有更早的交易日,只看这一天" };
+    }
+  }
   let before: string[] = [];
   try {
     const k = await fetchEndpoint(ctx, { endpoint: "tx_kline", symbol: "sh000002", args: { count: 100 }, consistency: { mode: "prefer_cache", max_age_ms: KLINE_MAX_AGE_MS }, signal });
@@ -212,6 +262,8 @@ export async function tradeWindow(ctx: ServiceContext, date: string, days: numbe
 /**
  * 那天和它之前 days−1 个交易日的六项读数(升序;取不到的日子也列出来,值是 null)。情绪历史和明日验证共用。
  * `refresh` 只重取那一天。
+ * 超过东财保留期的历史日期优先读本地历史库(archive-derived,不请求东财、不写快照);
+ * 保留期内继续走现有东财路径,仅在实时取不到且历史库覆盖该日时兜底读历史库。
  */
 export async function dailySeries(ctx: ServiceContext, date: string, days: number, refresh: boolean, signal: AbortSignal, now: Date): Promise<{ series: DayRow[]; gaps: string[] }> {
   const oldest = retentionFloor(now);
@@ -219,26 +271,54 @@ export async function dailySeries(ctx: ServiceContext, date: string, days: numbe
   const { window, gap } = await tradeWindow(ctx, date, days, signal);
   if (gap) gaps.push(gap);
 
+  const historyUncovered = new Set<string>();
   const series = await pool(window, CONCURRENCY, async (d): Promise<DayRow> => {
+    const preferHistory = d < oldest;
+    let historyHint = "";
+    if (preferHistory) {
+      const h = readHistoryDaily(ctx.dataRoot, d);
+      if (h.available && h.envelope) return dayRowFromHistory(d, h, false);
+      historyHint = historyUncoveredHint(h);
+      if (historyHint) historyUncovered.add(d);
+    }
+    const fallback = (): DayRow | null => {
+      if (preferHistory) return null;
+      const h = readHistoryDaily(ctx.dataRoot, d);
+      if (!h.available || !h.envelope) return null;
+      return dayRowFromHistory(d, h, true);
+    };
+    const withHint = (note: string) => [note, historyHint].filter(Boolean).join("; ");
     try {
       const r = await fetchEndpoint(ctx, { endpoint: "cn_shortline_daily", args: { date: d }, consistency: consistencyFor(d, oldest, refresh && d === date), signal });
       // ⚠️ 端点自己的说明(degraded / settled)在 extra 里,信封顶层没有
       const env = r.envelope as { status?: string; extra?: { degraded?: unknown; settled?: unknown } };
       const settled = typeof env?.extra?.settled === "boolean" ? env.extra.settled : null;
-      if (env?.status === "failed") return { date: d, values: valuesOf(null), status: "missing", settled: null, note: failedNote(env) || "没取到", cached: r.cached, fetched_at: r.fetched_at };
+      if (env?.status === "failed") {
+        const fb = fallback();
+        if (fb) return fb;
+        return { date: d, values: valuesOf(null), status: "missing", settled: null, note: withHint(failedNote(env) || "没取到"), cached: r.cached, fetched_at: r.fetched_at };
+      }
       const values = valuesOf(env);
       const lacks = READINGS.filter((x) => values[x.key] === null).map((x) => x.label);
-      const note = [typeof env?.extra?.degraded === "string" ? env.extra.degraded : "", lacks.length ? `缺 ${lacks.join("、")}` : ""].filter(Boolean).join(";");
+      if (lacks.length === READINGS.length) {
+        const fb = fallback();
+        if (fb) return fb;
+      }
+      const note = withHint([typeof env?.extra?.degraded === "string" ? env.extra.degraded : "", lacks.length ? `缺 ${lacks.join("、")}` : ""].filter(Boolean).join(";"));
       const status = lacks.length === READINGS.length ? "missing" : lacks.length || env?.status === "partial" ? "partial" : "ok";
       return { date: d, values, status, settled, note, cached: r.cached, fetched_at: r.fetched_at };
     } catch (e) {
       if (signal.aborted) throw e;
-      return { date: d, values: valuesOf(null), status: "missing", settled: null, note: noteOf(e), cached: false, fetched_at: null };
+      const fb = fallback();
+      if (fb) return fb;
+      return { date: d, values: valuesOf(null), status: "missing", settled: null, note: withHint(noteOf(e)), cached: false, fetched_at: null };
     }
   });
 
   const older = series.filter((s) => s.status === "missing" && s.date !== date).length;
   if (older) gaps.push(`${older} 个交易日没取到读数(东财这几张池只留最近一个月左右,更早又没缓存过的日子取不到),不进统计`);
+  const uncovered = [...historyUncovered].sort();
+  if (uncovered.length) gaps.push(`${uncovered.length} 个交易日本地历史库未覆盖:${uncovered.slice(0, 5).join("、")}${uncovered.length > 5 ? " 等" : ""}`);
   const target = series[series.length - 1]!;
   if (target.status === "missing") gaps.unshift(`${date} 的读数没取到${target.note ? `(${target.note})` : ""}`);
   return { series, gaps };
@@ -253,6 +333,10 @@ export async function shortlineHistory(ctx: ServiceContext, query: Record<string
   if (date > localClock(now, SCHEDULE_TZ).day) throw new ServiceError("bad_query", `${date} 还没到`);
   const { series, gaps } = await dailySeries(ctx, date, days, query.refresh === "1", signal, now);
   const rows = series.filter((s) => s.status !== "missing");
+  const archiveDays = series.filter((s) => s.note.includes("archive-derived")).length;
+  const source = archiveDays
+    ? `${HISTORY_SOURCE}；${archiveDays} 天历史日期来自本地历史库(archive-derived)`
+    : HISTORY_SOURCE;
   return {
     date, days,
     readings: READINGS.map(({ field: _f, record_key: _k, ...r }) => r),
@@ -261,6 +345,6 @@ export async function shortlineHistory(ctx: ServiceContext, query: Record<string
     diff: diffFor(date, rows),
     generated_at: now.toISOString(),
     gaps,
-    source: HISTORY_SOURCE,
+    source,
   };
 }

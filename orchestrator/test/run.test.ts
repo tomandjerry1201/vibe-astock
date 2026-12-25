@@ -8,8 +8,9 @@ import { fileURLToPath } from "node:url";
 import { configFromArgs, makeEngine, parseArgs } from "../src/run.ts";
 import { fetchEnv, makeConfig, defaultRunId, interpreterRoot, secretsFor, stages } from "../src/config.ts";
 import { localAgentCapabilities } from "../src/engine.ts";
-import { loadSavedAgentPaths } from "../src/local_agent_runtime.ts";
+import { loadSavedAgentPaths, AGENT_PATHS_KEY } from "../src/local_agent_runtime.ts";
 import { buildGateRewritePrompt, buildStagePrompt } from "../src/finance/stages.ts";
+import { cleanupDataRoot, seedKv } from "./helpers/storage.ts";
 
 
 import "../src/finance/register.ts";   // 测试文件也是入口:插件要先注册
@@ -224,7 +225,7 @@ if(a[0]==='--help'){console.log('--tools --strict-mcp-config --mcp-config --sett
 let input='';process.stdin.on('data',x=>input+=x);process.stdin.on('end',()=>{const req=JSON.parse(input.trim());
 console.log(JSON.stringify({type:'control_response',response:{subtype:'success',request_id:req.request_id,response:{account:null}}}))});
 `, { mode: 0o700 });
-    fs.writeFileSync(path.join(repo, ".local", "local-agents.json"), JSON.stringify({ codebuddy_bin: bin }));
+    seedKv(path.join(repo, ".local"), AGENT_PATHS_KEY, { codebuddy_bin: bin });
     const env = { PATH: "/usr/bin:/bin" };
     const cfg = configFromArgs({ symbol: "300308", "repo-root": repo }, {
       ...env, VRA_REQUEST_LLM_META: JSON.stringify({ provider: "cli-codebuddy" }),
@@ -233,6 +234,7 @@ console.log(JSON.stringify({type:'control_response',response:{subtype:'success',
     assert.equal(built.runtime.version, "codebuddy/wb-saved-test", "子进程没读数据根里保存的位置,会去找自动检测的那个(或报未安装)");
   } finally {
     loadSavedAgentPaths(path.join(repo, "absent"));
+    cleanupDataRoot(path.join(repo, ".local"));
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });

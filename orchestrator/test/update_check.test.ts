@@ -3,13 +3,23 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createApiServer } from "../src/api.ts";
-import { CHECK_INTERVAL_MS, FETCH_TIMEOUT_MS, RELEASES_API, RETRY_INTERVAL_MS, isNewer, parseVersion, updateAction, updateStatus, type UpdateDeps } from "../src/update_check.ts";
+import { CHECK_INTERVAL_MS, FETCH_TIMEOUT_MS, RELEASES_API, RETRY_INTERVAL_MS, UPDATE_STATE_KEY, isNewer, parseVersion, updateAction, updateStatus, type UpdateDeps } from "../src/update_check.ts";
+import { cleanupDataRoot, execSqlUnchecked, resetStorage, seedKv, testDb } from "./helpers/storage.ts";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "vr-update-"));
+const roots: string[] = [];
+const tmp = () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "vr-update-"));
+  roots.push(d);
+  return d;
+};
+after(() => {
+  for (const d of roots) cleanupDataRoot(d);
+  resetStorage();
+});
 const T0 = Date.parse("2026-10-09T08:00:00Z");
 
 type Call = { url: string; init: RequestInit };
@@ -56,9 +66,11 @@ test("新版提示:有新版就提示;请求只带版本号;链接按版本号�
   assert.equal(v.current, "2.0.0");
   assert.equal(v.install, "source");
   assert.equal(v.error, null);
-  const saved = JSON.parse(fs.readFileSync(path.join(d.dataRoot, "update.json"), "utf8"));
+  const savedRow = testDb(d.dataRoot).prepare("SELECT value FROM kv WHERE key = ?").get(UPDATE_STATE_KEY) as { value: string };
+  const saved = JSON.parse(savedRow.value);
   assert.equal(saved.checked_at, new Date(T0).toISOString());
-  assert.ok(!JSON.stringify(saved).includes("notes"), "发布说明不落盘");
+  assert.ok(!savedRow.value.includes("notes"), "发布说明不落盘");
+  assert.equal(fs.existsSync(path.join(d.dataRoot, "update.json")), false, "不再写 update.json");
 });
 
 test("新版提示:一天只查一次;失败一小时后重试;同时来的请求只查一次", async () => {
@@ -158,7 +170,7 @@ test("新版提示:关掉 / 跳过某版 / 环境变量关掉都不联网或不�
   await assert.rejects(updateAction(d, { action: "nuke" }), /action 只能是/);
 });
 
-test("新版提示:查的时候用户刚关掉,以磁盘上的开关为准;状态文件坏了按默认", async () => {
+test("新版提示:查的时候用户刚关掉,以库里的开关为准;状态坏了按默认", async () => {
   let release2: (r: Response) => void = () => {};
   const { f } = fakeFetch(() => new Promise<Response>((r) => { release2 = r; }));
   const d = deps({ fetchImpl: f });
@@ -169,18 +181,22 @@ test("新版提示:查的时候用户刚关掉,以磁盘上的开关为准;状�
   const v = await pending;
   assert.equal(v.enabled, false, "检查结果不能把刚关掉的开关改回来");
   assert.equal(v.update_available, false);
-  fs.writeFileSync(path.join(d.dataRoot, "update.json"), "{bad");
+  testDb(d.dataRoot);
+  execSqlUnchecked(d.dataRoot, "INSERT INTO kv (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    [UPDATE_STATE_KEY, "{bad", new Date().toISOString()]);
   const fresh = await updateStatus({ ...d, fetchImpl: fakeFetch(() => release("v2.0.1")).f });
   assert.equal(fresh.enabled, true);
   assert.equal(fresh.update_available, true);
+  const repaired = testDb(d.dataRoot).prepare("SELECT value FROM kv WHERE key = ?").get(UPDATE_STATE_KEY) as { value: string };
+  assert.equal(JSON.parse(repaired.value).enabled, true, "坏状态被合法新状态替换");
   // 手改出来的 latest 地址不是本仓库发布页 → 丢掉
-  fs.writeFileSync(path.join(d.dataRoot, "update.json"), JSON.stringify({ enabled: true, checked_at: new Date(d.clock.t).toISOString(), latest: { version: "9.0.0", url: "https://evil.example/" } }));
+  seedKv(d.dataRoot, UPDATE_STATE_KEY, { enabled: true, checked_at: new Date(d.clock.t).toISOString(), latest: { version: "9.0.0", url: "https://evil.example/" } });
   const tampered = await updateStatus(d);
   assert.equal(tampered.latest, null);
   assert.equal(tampered.update_available, false);
   // 地址以本仓库发布页开头但用 ../ 跳到别处:存的地址一律不用,按标签重拼
   const at = new Date(d.clock.t).toISOString();
-  const put = (latest: unknown) => fs.writeFileSync(path.join(d.dataRoot, "update.json"), JSON.stringify({ enabled: true, checked_at: at, latest }));
+  const put = (latest: unknown) => seedKv(d.dataRoot, UPDATE_STATE_KEY, { enabled: true, checked_at: at, latest });
   put({ version: "9.0.0", tag: "v9.0.0", url: "https://github.com/simonlin1212/vibe-astock/releases/../../../evil/repo/releases" });
   assert.equal((await updateStatus(d)).latest?.url, "https://github.com/simonlin1212/vibe-astock/releases/tag/v9.0.0");
   for (const bad of [

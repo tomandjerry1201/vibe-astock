@@ -117,6 +117,7 @@ test("持仓页数据:有旧记录先迁移;缺行情的不进合计;按币种�
     const d = await api.portfolio("fifo");
     assert.deepEqual(s.calls.slice(0, 2), [["holdings", "fifo"], ["act", { action: "migrate", method: "fifo" }]]);
     assert.equal(d.migration, migration);
+    assert.equal(d.migration?.backup, "ledger/持仓迁移备份-2026-09-01", "backup 标识原样带回");
     const [mt, tc, ap] = d.holdings;
     assert.equal(mt!.name, "行情名", "流水没写名称时用行情的名称");
     assert.equal(mt!.market_value, 1200);
@@ -225,6 +226,20 @@ test("界面:备注在隐私模式下遮;缺行情的只数写在合计旁;只�
   assert.match(page, /\{data\?\.migration_error && \(/);
   assert.match(page, /没能自动转成流水：\{show\(data\.migration_error\)\}/);
   assert.match(page, /l\.migrated_trade \? "按它现在的数替换那笔期初持仓" : "按它补一笔期初持仓"/);
+  assert.doesNotMatch(page, /原文件备份|备份在数据目录|里面有恢复说明/, "备份不再是磁盘目录/README 语义");
+});
+
+test("界面:迁移/导入前的备份提示展示数据库备份标识，不冒充数据目录文件", async () => {
+  const { withRenderer, textOf } = await import("./helpers/render.ts");
+  await withRenderer(async (r) => {
+    const { BackupNotice } = await r.load("/src/verticals/finance/pages/Portfolio.tsx");
+    const migrated = textOf(r.html(BackupNotice, { when: "改动前", backup: "ledger/持仓迁移备份-2026-09-01" }));
+    assert.match(migrated, /改动前的数据已在本机数据库留备份（备份标识：\s*ledger\/持仓迁移备份-2026-09-01\s*），需要回退时可按该备份标识从数据库导出恢复/);
+    assert.doesNotMatch(migrated, /原文件|数据目录|README|恢复说明/);
+    const imported = textOf(r.html(BackupNotice, { when: "导入前", backup: "ledger/持仓导入备份-2026-10-09", extra: "也可以直接在下面的流水列表里逐笔删" }));
+    assert.match(imported, /导入前的数据已在本机数据库留备份（备份标识：\s*ledger\/持仓导入备份-2026-10-09\s*），需要回退时可按该备份标识从数据库导出恢复；也可以直接在下面的流水列表里逐笔删/);
+    assert.doesNotMatch(imported, /原文件|数据目录|README|恢复说明/);
+  });
 });
 
 test("给 AI 的持仓：没取到现价直说，不写「现价null」；汇总说清有几只没算进去（第四轮审计 C4）", async () => {

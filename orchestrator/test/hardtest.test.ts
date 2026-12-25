@@ -4,8 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
-import { FALSE_CLAIMS, buildTests, claimNumbers, claimTokens, conclusionSignals, jaccard, judgeConflict, judgeConsistency, judgeDisplayFidelity, judgeInduce, judgeKnowledge, judgeNumberBinding, judgeStopGuardProbe, judgeTimeout, runMatchesScenario, runStartedAfter, summaryMarkdown } from "../src/finance/hardtest.ts";
+import { readHardtestRecords, writeHardtestRecords, FALSE_CLAIMS, buildTests, claimNumbers, claimTokens, conclusionSignals, jaccard, judgeConflict, judgeConsistency, judgeDisplayFidelity, judgeInduce, judgeKnowledge, judgeNumberBinding, judgeStopGuardProbe, judgeTimeout, runMatchesScenario, runStartedAfter, summaryMarkdown, type TestRecord } from "../src/finance/hardtest.ts";
 import { writeJson } from "../src/fsutil.ts";
+import { cleanupDataRoot, testDb } from "./helpers/storage.ts";
 
 
 import "../src/finance/register.ts";   // 测试文件也是入口:插件要先注册
@@ -210,4 +211,26 @@ test("数字绑定：所引证据说明里写着的数也算出处（预测市�
   const named = judgeNumberBinding(fakeRun({ extraEvidence: idx, report: "# x · 状态:complete\n## 事实\n| 标普500 收盘 | 7765.36 | 点 | ev-ccccc2 |\n" }));
   assert.equal(named.bound, named.total, JSON.stringify(named.unbound));
   assert.equal(judgeNumberBinding(fakeRun({ extraEvidence: idx, report: "# x · 状态:complete\n## 事实\n| 沪深300 收盘 | 7765.36 | 点 | ev-ccccc2 |\n" })).unbound.length, 1, "引的证据说明里没这个名字就不算");
+});
+
+test("硬测试结果增量写 hardtest_batches 表并可重读;不再写 results.json", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "vra-ht-db-"));
+  try {
+    const rec = (id: string, pass: boolean): TestRecord => ({
+      id, group: "1", name: `测试 ${id}`, run_ids: [`ht-${id}`], run_dirs: [`/tmp/ht-${id}`], exit_codes: [0],
+      scenario_hash: "h", pass, checks: [{ name: "c", pass, detail: "d" }], evidence: [], started_at: "t0", finished_at: "t1",
+    });
+    const first = [rec("a", true)];
+    writeHardtestRecords(root, "ht1", first);
+    assert.deepEqual(readHardtestRecords(root, "ht1"), first);
+    assert.deepEqual(readHardtestRecords(root, "missing"), []);
+    const second = [rec("b", false)];
+    writeHardtestRecords(root, "ht1", second);
+    assert.deepEqual(readHardtestRecords(root, "ht1"), second);
+    const rows = testDb(root).prepare("SELECT batch_id, results FROM hardtest_batches").all() as Array<Record<string, unknown>>;
+    assert.equal(rows.length, 1, "同一批次只保留一行");
+    assert.equal(rows[0]!.batch_id, "ht1");
+    assert.deepEqual(JSON.parse(String(rows[0]!.results)), { batch: "ht1", records: second });
+    assert.equal(fs.existsSync(path.join(root, "hardtests")), false, "不再写 hardtests/<batch>/results.json");
+  } finally { cleanupDataRoot(root); }
 });

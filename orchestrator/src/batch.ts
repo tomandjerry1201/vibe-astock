@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 批量研究(Phase 1 M3):多个主体顺序跑完整研究(每个独立 run-id,互不影响),汇总到 .local/batches/<batch-id>/summary.md + summary.json。
+ * 批量研究(Phase 1 M3):多个主体顺序跑完整研究(每个独立 run-id,互不影响),汇总写主库 batches 表 + .local/batches/<batch-id>/summary.md。
  * 汇总只转录各运行的状态 / 标准产出列的 calc id / 证据数 / 冲突数 / 报告路径,不做任何横向数值比较(派生量归 calc)。
  * 用法:node orchestrator/src/batch.ts --symbols 300308,002463 [--provider <AI 来源>] [--model m] [--market SZ] [--endpoints full|core] [--knowledge on|off] [--python P] [--batch-id X] [--no-agent] [--overwrite]
  * 大脑:不传 --provider 就用后台默认(<数据根>/config.json 的 provider.profile 或环境变量 VRA_PROVIDER);--model 只对模型 API 有效。
@@ -11,7 +11,8 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { RUN_ID_RE } from "./config.ts";
-import { readJsonIfExists, writeJson } from "./fsutil.ts";
+import { openDb } from "./db.ts";
+import { readJsonIfExists } from "./fsutil.ts";
 import { assertNoRemovedFlags, optionValue, parseArgs } from "./run.ts";
 import { assertKnowledgeFlag, assertMarket, assertScope, repoRootFromHere, researchEnv, researchRuntimeEnv, serviceContext } from "./service.ts";
 
@@ -98,7 +99,16 @@ export function runBatch(opts: { symbols: string[]; market?: string; endpoints?:
   const dir = path.join(ctx.dataRoot, "batches", batchId);
   fs.mkdirSync(dir, { recursive: true });
   const items: BatchItem[] = [];
-  const flush = () => { writeJson(path.join(dir, "summary.json"), { batch_id: batchId, items }); fs.writeFileSync(path.join(dir, "summary.md"), batchSummaryMarkdown(batchId, items)); };
+  const flush = () => {
+    const summary = { batch_id: batchId, items };
+    const now = new Date().toISOString();
+    const db = openDb(ctx.dataRoot);
+    db.prepare(
+      "INSERT INTO batches (batch_id, summary, created_at, updated_at) VALUES (?, ?, ?, ?) " +
+        "ON CONFLICT(batch_id) DO UPDATE SET summary = excluded.summary, updated_at = excluded.updated_at",
+    ).run(batchId, JSON.stringify(summary), now, now);
+    fs.writeFileSync(path.join(dir, "summary.md"), batchSummaryMarkdown(batchId, items));
+  };
   for (const symRaw of opts.symbols) {
     const symbol = symRaw.trim();
     if (!/^[A-Za-z0-9.\-]{1,12}$/.test(symbol)) { items.push({ symbol, run_id: "-", exit_code: null, status: null, evidence_count: null, calculation_count: null, conflicts: null, standard_columns: null, report: null, viewer: null, duration_ms: 0, error: "非法代码" }); flush(); continue; }

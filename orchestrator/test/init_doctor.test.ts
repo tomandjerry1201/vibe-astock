@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { CONSTITUTION_REL } from "../src/config.ts";
@@ -10,7 +10,10 @@ import { cmpVersion, minimalEnv, runDoctor, scanSecrets, type Exec } from "../sr
 import { assertDataRootInside, detectPython, gitignoreCovers, initOptionsFromArgs, runInit } from "../src/init.ts";
 import { parseArgs } from "../src/run.ts";
 import { startupMissingFiles } from "../src/startup.ts";
-import { executableCandidates, loadSavedAgentPaths, type LocalAgentStatus } from "../src/local_agent_runtime.ts";
+import { AGENT_PATHS_KEY, executableCandidates, loadSavedAgentPaths, type LocalAgentStatus } from "../src/local_agent_runtime.ts";
+import { cleanupDataRoot, resetStorage, seedKv, testDb } from "./helpers/storage.ts";
+
+after(() => resetStorage());
 
 
 import "../src/finance/register.ts";   // 测试文件也是入口:插件要先注册
@@ -170,9 +173,13 @@ test("doctor:版本比较;密钥扫描命中 sk-… / Bearer / 环境密钥值,�
 test("doctor:体检认设置页保存的 WorkBuddy 位置(#50),不只看自动检测", async (t) => {
   const doctorRepo = tmpDoctorRepo();
   const saved = path.join(doctorRepo, "D-drive", "WorkBuddy", "resources", "app.asar.unpacked", "cli", "bin", "codebuddy");
-  t.after(() => { loadSavedAgentPaths(path.join(doctorRepo, "absent")); fs.rmSync(doctorRepo, { recursive: true, force: true }); });
+  t.after(() => {
+    loadSavedAgentPaths(path.join(doctorRepo, "absent"));
+    cleanupDataRoot(path.join(doctorRepo, ".local"));
+    fs.rmSync(doctorRepo, { recursive: true, force: true });
+  });
   fs.mkdirSync(path.join(doctorRepo, ".local"), { recursive: true });
-  fs.writeFileSync(path.join(doctorRepo, ".local", "local-agents.json"), JSON.stringify({ codebuddy_bin: saved }));
+  seedKv(path.join(doctorRepo, ".local"), AGENT_PATHS_KEY, { codebuddy_bin: saved });
   let first: string | undefined;
   const ok: Exec = (_cmd, args) => args[0] === "-c" ? { status: 0, stdout: "3.12.4\n", stderr: "" } : { status: 1, stdout: "", stderr: "" };
   await runDoctor({ repoRoot: doctorRepo, env: { PATH: "/usr/bin", HOME: FAKE_HOME }, exec: ok, python: "/fake/python", writeReport: false,
@@ -188,7 +195,10 @@ test("doctor:假 exec + 假 Agent 探测 → 全绿;没有可用大脑 → warn;
     return { status: 1, stdout: "", stderr: `unexpected ${cmd} ${args.join(" ")}` };
   };
   const doctorRepo = tmpDoctorRepo();
-  t.after(() => fs.rmSync(doctorRepo, { recursive: true, force: true }));
+  t.after(() => {
+    cleanupDataRoot(path.join(doctorRepo, ".local"));
+    fs.rmSync(doctorRepo, { recursive: true, force: true });
+  });
   fs.mkdirSync(path.join(doctorRepo, ".local"), { recursive: true });
   const base = { PATH: "/usr/bin", HOME: FAKE_HOME };
   const doctor = (env: Record<string, string>, extra: Partial<Parameters<typeof runDoctor>[0]> = {}) =>
@@ -273,29 +283,53 @@ test("doctor:假 exec + 假 Agent 探测 → 全绿;没有可用大脑 → warn;
   assert.equal(rn?.status, "fail"); assert.match(rn?.detail ?? "", /openai-api/); assert.match(rn?.fix ?? "", /cli-codex/);
   assert.equal(renamed.exit_code, 3);
 
-  // ⑧ 报告落盘:路径相对化为 <repo>、子进程输出经 redact
+  // ⑧ 报告写入主库 doctor_reports:返回稳定 DB 标识、路径相对化为 <repo>、子进程输出经 redact
   const repoR = tmpRepo(); fs.mkdirSync(path.join(repoR, ".local"), { recursive: true });
   const leaky: Exec = (cmd, args) => args[0] === "-c" ? { status: 1, stdout: "", stderr: "Error: token=abcdefghijklmnop1234 rejected" } : good(cmd, args);
   const rr = await runDoctor({ repoRoot: repoR, env: base, exec: leaky, python: "/fake/python", writeReport: true, probeAgents: probes("not_installed") });
-  assert.ok(rr.report && fs.existsSync(rr.report));
-  const rep = fs.readFileSync(rr.report!, "utf8");
+  assert.match(rr.report ?? "", /^doctor_reports\/\d+$/);
+  const rrDb = testDb(path.join(repoR, ".local"));
+  const rrRow = rrDb.prepare("SELECT id, generated_at, report FROM doctor_reports ORDER BY id DESC LIMIT 1").get() as { id: number; generated_at: string; report: string };
+  assert.equal(rr.report, `doctor_reports/${rrRow.id}`);
+  assert.ok(fs.existsSync(path.join(repoR, ".local", "data.sqlite3")));
+  assert.equal((JSON.parse(rrRow.report) as { generated_at?: unknown }).generated_at, rrRow.generated_at);
+  const rep = String(rrRow.report);
   assert.ok(!rep.includes(repoR), "报告里不出现绝对产品根"); assert.ok(rep.includes("<repo>"));
   assert.ok(!rep.includes("abcdefghijklmnop1234"), "子进程输出里的 token 必须脱敏");
+  cleanupDataRoot(path.join(repoR, ".local"));
   // 数据根是符号链接 → data_root_boundary fail,且不写报告 / 探针
   const repoS = tmpRepo(); const out2 = fs.mkdtempSync(path.join(os.tmpdir(), "vra-out2-")); fs.symlinkSync(out2, path.join(repoS, ".local"));
   const rs = await runDoctor({ repoRoot: repoS, env: base, exec: good, python: "/fake/python", writeReport: true, probeAgents: probes("not_installed") });
   const rsb = byId(rs);
   assert.equal(rsb.data_root_boundary.status, "fail"); assert.equal(rsb.data_root.status, "skip"); assert.equal(rs.report, null); assert.equal(rs.exit_code, 3);
   assert.deepEqual(fs.readdirSync(out2), [], "符号链接指向的目录里不得有任何写入");
-  // 数据根本身正常,但 .local/doctor 是指向仓库外的符号链接 → 报告不写(warn),探针叶子是符号链接 → data_root fail;仓库外仍空
+  // 数据根本身正常,探针叶子是符号链接 → data_root fail;报告已改写入数据库,不再使用 .local/doctor 目录,仓库外仍空
   const repoD = tmpRepo(); const out3 = fs.mkdtempSync(path.join(os.tmpdir(), "vra-out3-")); fs.mkdirSync(path.join(repoD, ".local"));
   fs.symlinkSync(out3, path.join(repoD, ".local", "doctor"));
   fs.symlinkSync(path.join(out3, "probe-target"), path.join(repoD, ".local", `.doctor-write-${process.pid}`));
   const rd = await runDoctor({ repoRoot: repoD, env: base, exec: good, python: "/fake/python", writeReport: true, probeAgents: probes("not_installed") });
   const rdb = byId(rd);
-  assert.equal(rd.report, null); assert.equal(rdb.report?.status, "warn"); assert.equal(rdb.data_root.status, "fail");
-  assert.deepEqual(fs.readdirSync(out3), [], "doctor/ 或探针是符号链接时仓库外不得有任何写入");
-  assert.ok(rd.tally.warn >= 1 && rd.exit_code === 3, "报告落盘 warn 计入 tally");
+  assert.match(rd.report ?? "", /^doctor_reports\/\d+$/);
+  assert.equal(rdb.report, undefined);
+  assert.equal(rdb.data_root.status, "fail");
+  assert.deepEqual(fs.readdirSync(out3), [], "探针是符号链接时仓库外不得有任何写入");
+  cleanupDataRoot(path.join(repoD, ".local"));
+  // 主库路径是符号链接:写报告失败记 warn,不覆盖仓库外目标,也不改变体检退出码
+  const repoDB = tmpRepo(); const out4 = fs.mkdtempSync(path.join(os.tmpdir(), "vra-out4-"));
+  fs.mkdirSync(path.join(repoDB, ".local"));
+  fs.writeFileSync(path.join(out4, "victim.sqlite3"), "不要动我\n");
+  fs.symlinkSync(path.join(out4, "victim.sqlite3"), path.join(repoDB, ".local", "data.sqlite3"));
+  const baseline = await runDoctor({ repoRoot: repoDB, env: base, exec: good, python: "/fake/python", writeReport: false, probeAgents: probes("not_installed") });
+  const rdb2 = await runDoctor({ repoRoot: repoDB, env: base, exec: good, python: "/fake/python", writeReport: true, probeAgents: probes("not_installed") });
+  const rdb2b = byId(rdb2);
+  assert.equal(rdb2.report, null);
+  assert.equal(rdb2b.report?.status, "warn");
+  assert.match(rdb2b.report?.detail ?? "", /符号链接/);
+  assert.equal(rdb2.exit_code, baseline.exit_code, "写 DB 失败只记 warn,不改变体检退出码");
+  assert.equal(fs.readFileSync(path.join(out4, "victim.sqlite3"), "utf8"), "不要动我\n");
+  assert.deepEqual(fs.readdirSync(out4), ["victim.sqlite3"]);
+  fs.rmSync(repoR, { recursive: true, force: true }); fs.rmSync(repoS, { recursive: true, force: true }); fs.rmSync(out2, { recursive: true, force: true });
+  fs.rmSync(repoD, { recursive: true, force: true }); fs.rmSync(out3, { recursive: true, force: true }); fs.rmSync(repoDB, { recursive: true, force: true }); fs.rmSync(out4, { recursive: true, force: true });
 
   // ⑨ 子进程不拿密钥:体检起的子进程(Python / calc)要么不传 env(defaultExec 用 minimalEnv 白名单),要么只传白名单
   const seen: (Record<string, string> | undefined)[] = [];
